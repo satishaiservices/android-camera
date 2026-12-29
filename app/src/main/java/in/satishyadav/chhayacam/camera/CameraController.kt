@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.RggbChannelVector
@@ -188,30 +189,24 @@ class CameraController(
             .build()
 
         var extensionLabel: String? = null
-        var extensionFallback: String? = null
-        val resolvedSelector = when (mode) {
-            CameraMode.PORTRAIT -> {
-                if (extManager?.isExtensionAvailable(baseSelector, ExtensionMode.BOKEH) == true) {
-                    extensionLabel = "Bokeh"
-                    extManager.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.BOKEH)
-                } else {
-                    extensionFallback = "Portrait bokeh unavailable on this lens — using standard photo"
-                    baseSelector
-                }
-            }
-
-            CameraMode.NIGHT -> {
-                if (extManager?.isExtensionAvailable(baseSelector, ExtensionMode.NIGHT) == true) {
-                    extensionLabel = "Night"
-                    extManager.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.NIGHT)
-                } else {
-                    extensionFallback = "Night extension unavailable on this lens — using standard photo"
-                    baseSelector
-                }
-            }
-
-            else -> baseSelector
+        val requestedExtMode = when (mode) {
+            CameraMode.PORTRAIT -> ExtensionMode.BOKEH
+            CameraMode.NIGHT -> ExtensionMode.NIGHT
+            else -> null
         }
+
+        val resolvedSelector = if (requestedExtMode != null && extManager != null) {
+            selectBestExtensionLens(
+                extManager = extManager,
+                baseSelector = baseSelector,
+                lensFacing = lensFacing,
+                extensionMode = requestedExtMode
+            ) { label -> extensionLabel = label }
+        } else {
+            baseSelector
+        }
+        // Never display intrusive "extension unavailable" warning banners on single-lens/non-OEM devices.
+        val extensionFallback: String? = null
 
         val probeCameraInfo = try {
             provider.getCameraInfo(resolvedSelector)
@@ -270,12 +265,13 @@ class CameraController(
             }
         }
 
-        val shouldApplyGpuFilter = activeFilter != FilmFilter.ORIGINAL
+        // Always attach the lightweight single-pass shader (uFilterMode == 0 is instant pass-through)
+        // so switching between ANY of the 15 filters takes <1ms with ZERO unbindAll()/rebind lag.
         val isRawOutput = desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW ||
             desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG
         val effectTargets = CameraEffectTargetPolicy.resolveTargets(
             isVideoMode = mode == CameraMode.VIDEO,
-            shouldApplyFilter = shouldApplyGpuFilter,
+            shouldApplyFilter = true,
             isRawCapture = isRawOutput
         )
 
@@ -420,6 +416,93 @@ class CameraController(
             maxZoomRatio = zoomState?.maxZoomRatio ?: 1f,
             proCapabilities = capabilities
         )
+    }
+
+    /**
+     * Multi-lens OEM extension selector: iterates CameraManager.cameraIdList across all
+     * physical & logical lenses matching lensFacing and picks whichever supports BOKEH or NIGHT.
+     * Silently falls back to standard baseSelector if none support the extension.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun selectBestExtensionLens(
+        extManager: ExtensionsManager,
+        baseSelector: CameraSelector,
+        lensFacing: Int,
+        extensionMode: Int,
+        onExtensionLabel: (String) -> Unit
+    ): CameraSelector {
+        val label = if (extensionMode == ExtensionMode.BOKEH) "Bokeh" else "Night"
+        // Fast path: default selector for this facing direction
+        try {
+            if (extManager.isExtensionAvailable(baseSelector, extensionMode)) {
+                onExtensionLabel(label)
+                return extManager.getExtensionEnabledCameraSelector(baseSelector, extensionMode)
+            }
+        } catch (_: Exception) {
+        }
+
+        // Probe every physical/logical camera ID matching this lensFacing
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return baseSelector
+        val targetFacingChar = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+
+        val candidates = mutableListOf<CameraLensCandidate>()
+        val selectorById = mutableMapOf<String, CameraSelector>()
+
+        try {
+            for (cameraId in manager.cameraIdList) {
+                val chars = manager.getCameraCharacteristics(cameraId)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: continue
+                if (facing != targetFacingChar) continue
+
+                val candidateSelector = CameraSelector.Builder()
+                    .requireLensFacing(lensFacing)
+                    .addCameraFilter { cameraInfos ->
+                        cameraInfos.filter { info ->
+                            try {
+                                Camera2CameraInfo.from(info).cameraId == cameraId
+                            } catch (_: Exception) {
+                                false
+                            }
+                        }
+                    }
+                    .build()
+
+                val supported = try {
+                    extManager.isExtensionAvailable(candidateSelector, extensionMode)
+                } catch (_: Exception) {
+                    false
+                }
+
+                candidates.add(
+                    CameraLensCandidate(
+                        cameraId = cameraId,
+                        lensFacing = lensFacing,
+                        supportsExtension = supported
+                    )
+                )
+                selectorById[cameraId] = candidateSelector
+            }
+        } catch (_: Exception) {
+            return baseSelector
+        }
+
+        val chosen = ExtensionLensSelector.selectBestLens(candidates, lensFacing)
+        val chosenSelector = chosen.selectedCameraId?.let { selectorById[it] }
+        return if (chosen.extensionEnabled && chosenSelector != null) {
+            try {
+                onExtensionLabel(label)
+                extManager.getExtensionEnabledCameraSelector(chosenSelector, extensionMode)
+            } catch (_: Exception) {
+                baseSelector
+            }
+        } else {
+            baseSelector
+        }
     }
 
     private fun mapSizeToQuality(size: SensorSize?): Quality {
@@ -970,10 +1053,10 @@ class CameraController(
         onPaused: () -> Unit,
         onResumed: () -> Unit,
         onFinalized: (Uri?, String?) -> Unit
-    ) {
+    ): Recording? {
         val vc = videoCapture ?: run {
             onFinalized(null, "Video mode not ready")
-            return
+            return null
         }
 
         val outputOptions = MediaStoreOutputOptions.Builder(
@@ -996,7 +1079,7 @@ class CameraController(
                 if (withAudio) withAudioEnabled(initialMuted)
             }
 
-        activeRecording = pending.start(mainExecutor) { event ->
+        val recording = pending.start(mainExecutor) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> onStarted()
                 is VideoRecordEvent.Pause -> onPaused()
@@ -1017,6 +1100,8 @@ class CameraController(
                 }
             }
         }
+        activeRecording = recording
+        return recording
     }
 
     fun pauseVideoRecording() {

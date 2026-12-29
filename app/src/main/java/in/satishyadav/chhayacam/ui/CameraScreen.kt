@@ -278,6 +278,8 @@ fun CameraScreen(
         (uiState.histogramEnabled || uiState.focusPeakingEnabled)
     val gpuEffectActive = uiState.activeFilter != FilmFilter.ORIGINAL
 
+    // NOTE: activeFilter / gpuEffectActive are intentionally NOT keys here so switching
+    // between ANY of the 15 filters updates the GPU shader uniform in-place (<1ms, zero rebind).
     LaunchedEffect(
         uiState.activeMode,
         uiState.activeExtraMode,
@@ -286,7 +288,6 @@ fun CameraScreen(
         uiState.selectedPhotoResolution,
         uiState.selectedVideoResolution,
         uiState.selectedVideoFps,
-        gpuEffectActive,
         analysisActive,
         hasCameraPermission
     ) {
@@ -339,10 +340,21 @@ fun CameraScreen(
                                 viewModel.dismissFilterTray()
                                 return@detectTapGestures
                             }
-                            val surfaceOffset = with(coordinateTransformer) {
+                            val rawTransformed = with(coordinateTransformer) {
                                 viewOffset.transform()
                             }
-                            viewModel.onTapToFocus(viewOffset, surfaceOffset, request)
+                            // Guarantee tap-to-focus fires immediately even if matrix is initializing
+                            val safeSurfaceOffset = if (
+                                rawTransformed.x.isFinite() && rawTransformed.y.isFinite()
+                            ) {
+                                rawTransformed
+                            } else {
+                                Offset(
+                                    x = (viewOffset.x / size.width.coerceAtLeast(1)) * request.resolution.width,
+                                    y = (viewOffset.y / size.height.coerceAtLeast(1)) * request.resolution.height
+                                )
+                            }
+                            viewModel.onTapToFocus(viewOffset, safeSurfaceOffset, request)
                         }
                     }
                     .pointerInput(Unit) {
@@ -676,7 +688,7 @@ fun CameraScreen(
             BurstCounterBadge(count = uiState.burstCount)
         }
 
-        val bannerMessage = uiState.statusMessage ?: uiState.cameraError ?: uiState.extensionFallbackMessage
+        val bannerMessage = uiState.statusMessage ?: uiState.cameraError
         AnimatedVisibility(
             visible = bannerMessage != null && !uiState.isRecording && !uiState.isBursting,
             enter = fadeIn(),
@@ -893,15 +905,22 @@ private fun FocusReticle(
     point: Offset,
     color: Color
 ) {
+    val scaleAnim = remember(point) { Animatable(1.38f) }
+    val alphaAnim = remember(point) { Animatable(1f) }
+    LaunchedEffect(point) {
+        scaleAnim.animateTo(1f, animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
+        alphaAnim.animateTo(0.25f, animationSpec = tween(durationMillis = 900))
+    }
+
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val boxSize = 68.dp.toPx()
+        val boxSize = 68.dp.toPx() * scaleAnim.value
         val half = boxSize / 2f
         drawRoundRect(
-            color = color,
+            color = color.copy(alpha = alphaAnim.value),
             topLeft = Offset(point.x - half, point.y - half),
             size = Size(boxSize, boxSize),
-            cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
-            style = Stroke(width = 1.6.dp.toPx())
+            cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
+            style = Stroke(width = 1.8.dp.toPx())
         )
     }
 }

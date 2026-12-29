@@ -296,6 +296,35 @@ private fun ShutterButton(
         overlay.shutterInnerFill
     }
 
+    // In Video mode, use a simple instant clickable modifier (no burst/long-press interception)
+    // so Start/Stop always responds immediately on tap.
+    val shutterGestureModifier = if (isVideoMode) {
+        Modifier.clickable(enabled = !isStopping, role = Role.Button, onClick = onClick)
+    } else {
+        Modifier.pointerInput(Unit) {
+            val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                pressed = true
+                val upBeforeTimeout = withTimeoutOrNull(longPressTimeout) {
+                    waitForUpOrCancellation()
+                }
+                if (upBeforeTimeout != null) {
+                    pressed = false
+                    onClick()
+                } else {
+                    try {
+                        onBurstStart()
+                        waitForUpOrCancellation()
+                    } finally {
+                        pressed = false
+                        onBurstStop()
+                    }
+                }
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .size(76.dp)
@@ -303,33 +332,7 @@ private fun ShutterButton(
             .scale(scale)
             .clip(CircleShape)
             .border(3.dp, overlay.shutterOuterRing, CircleShape)
-            .pointerInput(isVideoMode, isStopping) {
-                if (isStopping) return@pointerInput
-                val longPressTimeout = viewConfiguration.longPressTimeoutMillis
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
-                    val upBeforeTimeout = withTimeoutOrNull(longPressTimeout) {
-                        waitForUpOrCancellation()
-                    }
-                    if (upBeforeTimeout != null) {
-                        pressed = false
-                        onClick()
-                    } else if (!isVideoMode) {
-                        try {
-                            onBurstStart()
-                            waitForUpOrCancellation()
-                        } finally {
-                            pressed = false
-                            onBurstStop()
-                        }
-                    } else {
-                        waitForUpOrCancellation()
-                        pressed = false
-                        onClick()
-                    }
-                }
-            }
+            .then(shutterGestureModifier)
             .semantics {
                 contentDescription = when {
                     isStopping -> "Finalizing recording"

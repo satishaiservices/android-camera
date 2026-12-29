@@ -8,21 +8,32 @@ import android.graphics.Paint
 import kotlin.random.Random
 
 /**
- * Applies the exact same 15 film & color grading looks to captured JPEG bitmaps
- * so Photo, Pro, Portrait, and Night modes never need the unsupported
- * CameraEffect(PREVIEW | IMAGE_CAPTURE) target bitmask.
+ * Pre-compiles and caches all 15 film & color grading ColorMatrix objects once at startup
+ * so filter selection and JPEG saving perform zero matrix allocation overhead.
  */
 object FilmFilterBitmapProcessor {
+
+    private val cachedMatrices: Map<FilmFilter, ColorMatrix> by lazy {
+        FilmFilter.entries.associateWith { buildColorMatrix(it) }
+    }
+
+    private val cachedPaints: Map<FilmFilter, Paint> by lazy {
+        cachedMatrices.mapValues { (_, matrix) ->
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                colorFilter = ColorMatrixColorFilter(matrix)
+            }
+        }
+    }
+
+    val cachedFilterCount: Int
+        get() = cachedMatrices.size
 
     fun apply(source: Bitmap, filter: FilmFilter): Bitmap {
         if (filter == FilmFilter.ORIGINAL) return source
 
         val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
-        val matrix = buildColorMatrix(filter)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(matrix)
-        }
+        val paint = cachedPaints[filter] ?: return source
         canvas.drawBitmap(source, 0f, 0f, paint)
 
         val grainStrength = when (filter) {

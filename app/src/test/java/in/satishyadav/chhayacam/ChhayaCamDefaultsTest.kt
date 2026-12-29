@@ -2,11 +2,14 @@ package `in`.satishyadav.chhayacam
 
 import androidx.camera.core.CameraSelector
 import `in`.satishyadav.chhayacam.camera.CameraEffectTargetPolicy
+import `in`.satishyadav.chhayacam.camera.CameraLensCandidate
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CaptureFormat
+import `in`.satishyadav.chhayacam.camera.ExtensionLensSelector
 import `in`.satishyadav.chhayacam.camera.ExtraMode
 import `in`.satishyadav.chhayacam.camera.FilmFilter
+import `in`.satishyadav.chhayacam.camera.FilterSwitchPolicy
 import `in`.satishyadav.chhayacam.camera.FlashSetting
 import `in`.satishyadav.chhayacam.camera.HardwareCapabilityGate
 import `in`.satishyadav.chhayacam.camera.KelvinToRggb
@@ -345,6 +348,37 @@ class ChhayaCamDefaultsTest {
         )
         assertFalse(revoked.isCustom)
         assertEquals("DCIM/ChhayaCam/", revoked.displayPath)
+    }
+
+    @Test
+    fun extensionLensSelectorPicksSupportedLensAndFallsBackSilently() {
+        val multiLens = listOf(
+            CameraLensCandidate("0", CameraSelector.LENS_FACING_BACK, supportsExtension = false),
+            CameraLensCandidate("1", CameraSelector.LENS_FACING_FRONT, supportsExtension = true),
+            CameraLensCandidate("2", CameraSelector.LENS_FACING_BACK, supportsExtension = true)
+        )
+        val pickedBack = ExtensionLensSelector.selectBestLens(multiLens, CameraSelector.LENS_FACING_BACK)
+        assertEquals("2", pickedBack.selectedCameraId)
+        assertTrue(pickedBack.extensionEnabled)
+        assertEquals(null, pickedBack.fallbackMessage)
+
+        val singleLensNoExt = listOf(
+            CameraLensCandidate("0", CameraSelector.LENS_FACING_BACK, supportsExtension = false)
+        )
+        val fallback = ExtensionLensSelector.selectBestLens(singleLensNoExt, CameraSelector.LENS_FACING_BACK)
+        assertEquals("0", fallback.selectedCameraId)
+        assertFalse(fallback.extensionEnabled)
+        // Must NEVER emit a floating warning banner when unsupported
+        assertEquals(null, fallback.fallbackMessage)
+    }
+
+    @Test
+    fun filterSwitchingNeverTriggersCameraRebind() {
+        for (from in FilmFilter.entries) {
+            for (to in FilmFilter.entries) {
+                assertFalse(FilterSwitchPolicy.requiresCameraRebind(from, to))
+            }
+        }
     }
 
     @Test

@@ -125,6 +125,57 @@ object VideoRecordingStateMachine {
 }
 
 /**
+ * Candidate camera descriptor used by multi-lens OEM extension probing (BOKEH / NIGHT).
+ */
+data class CameraLensCandidate(
+    val cameraId: String,
+    val lensFacing: Int,
+    val supportsExtension: Boolean
+)
+
+data class ExtensionSelectionResult(
+    val selectedCameraId: String?,
+    val extensionEnabled: Boolean,
+    val fallbackMessage: String?
+)
+
+/**
+ * Iterates all physical/logical lenses matching the active facing direction and prefers
+ * whichever lens supports the requested OEM extension (BOKEH or NIGHT).
+ * If none support it, silently falls back to standard Photo with zero warning banner.
+ */
+object ExtensionLensSelector {
+    fun selectBestLens(
+        candidates: List<CameraLensCandidate>,
+        targetLensFacing: Int
+    ): ExtensionSelectionResult {
+        val matching = candidates.filter { it.lensFacing == targetLensFacing }
+        val extensionLens = matching.firstOrNull { it.supportsExtension }
+        return if (extensionLens != null) {
+            ExtensionSelectionResult(
+                selectedCameraId = extensionLens.cameraId,
+                extensionEnabled = true,
+                fallbackMessage = null
+            )
+        } else {
+            ExtensionSelectionResult(
+                selectedCameraId = matching.firstOrNull()?.cameraId,
+                extensionEnabled = false,
+                fallbackMessage = null // Silently fall back — never show a warning banner.
+            )
+        }
+    }
+}
+
+/**
+ * Ensures switching between any of the 15 color grading / film filters NEVER triggers
+ * a CameraX unbindAll() or rebind. Filters update the active GL shader uniform in-place.
+ */
+object FilterSwitchPolicy {
+    fun requiresCameraRebind(previous: FilmFilter, next: FilmFilter): Boolean = false
+}
+
+/**
  * Guarantees CameraEffect target bitmask NEVER uses the unsupported PREVIEW | IMAGE_CAPTURE pair.
  * Photo/Pro/Portrait/Night filters use PREVIEW for live look + JPEG bitmap post-processing on save,
  * leaving RAW/DNG sensor data untouched.

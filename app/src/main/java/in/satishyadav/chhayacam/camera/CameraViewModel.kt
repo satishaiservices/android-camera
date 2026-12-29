@@ -9,6 +9,7 @@ import android.location.LocationManager
 import android.net.Uri
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.SurfaceRequest
+import androidx.camera.video.Recording
 import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
@@ -49,6 +51,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     )
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    // ViewModel owns the single source-of-truth Recording instance so Compose recompositions
+    // can never shadow or lose the active recording reference.
+    private var activeRecording: Recording? = null
+    private val stopGuard = AtomicBoolean(false)
 
     private var timerJob: Job? = null
     private var messageJob: Job? = null
@@ -674,13 +681,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startRecording(withAudio: Boolean) {
         val state = _uiState.value
-        if (state.recordingPhase != VideoRecordingPhase.IDLE) return
+        if (state.recordingPhase != VideoRecordingPhase.IDLE || activeRecording != null) return
 
+        stopGuard.set(false)
         _uiState.update {
             it.copy(recordingPhase = VideoRecordingStateMachine.onStartRequested(it.recordingPhase))
         }
 
-        cameraController.startVideoRecording(
+        activeRecording = cameraController.startVideoRecording(
             withAudio = withAudio,
             initialMuted = state.isMicMuted,
             playSound = state.shutterSoundEnabled,
@@ -713,6 +721,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             },
             onFinalized = { uri, error ->
                 stopTimer()
+                activeRecording = null
+                stopGuard.set(false)
                 _uiState.update {
                     it.copy(
                         recordingPhase = VideoRecordingStateMachine.onEventFinalize(),
@@ -741,35 +751,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePauseResumeRecording() {
         val state = _uiState.value
+        val recording = activeRecording ?: return
         if (state.recordingPhase != VideoRecordingPhase.RECORDING &&
             state.recordingPhase != VideoRecordingPhase.PAUSED
         ) return
-        if (state.isRecordingPaused) {
-            cameraController.resumeVideoRecording()
-        } else {
-            cameraController.pauseVideoRecording()
+        try {
+            if (state.isRecordingPaused) recording.resume() else recording.pause()
+        } catch (_: Exception) {
         }
     }
 
     fun toggleMicMute() {
         val next = !_uiState.value.isMicMuted
         _uiState.update { it.copy(isMicMuted = next) }
-        if (_uiState.value.isRecording) {
-            cameraController.setRecordingMuted(next)
+        try {
+            activeRecording?.mute(next)
+        } catch (_: Exception) {
         }
     }
 
     fun stopRecording() {
         val phase = _uiState.value.recordingPhase
         if (phase == VideoRecordingPhase.IDLE || phase == VideoRecordingPhase.STOPPING) return
+        if (!stopGuard.compareAndSet(false, true)) return
+
         _uiState.update {
             it.copy(recordingPhase = VideoRecordingStateMachine.onStopRequested(phase))
         }
-        cameraController.stopVideoRecording()
+        try {
+            activeRecording?.stop() ?: cameraController.stopVideoRecording()
+        } catch (_: Exception) {
+            cameraController.stopVideoRecording()
+        }
     }
 
     fun stopRecordingIfActive() {
-        if (cameraController.isRecordingActive() ||
+        if (activeRecording != null ||
+            cameraController.isRecordingActive() ||
             _uiState.value.recordingPhase == VideoRecordingPhase.RECORDING ||
             _uiState.value.recordingPhase == VideoRecordingPhase.PAUSED ||
             _uiState.value.recordingPhase == VideoRecordingPhase.STARTING

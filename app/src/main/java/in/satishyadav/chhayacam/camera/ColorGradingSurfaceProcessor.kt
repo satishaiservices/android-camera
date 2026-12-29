@@ -363,6 +363,11 @@ class ColorGradingSurfaceProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAva
 
             void main() {
                 vec4 tex = texture2D(sTexture, vTexCoord);
+                // Fast pass-through for Original (zero extra math, keeps pipeline bound continuously)
+                if (uFilterMode == 0) {
+                    gl_FragColor = tex;
+                    return;
+                }
                 vec3 c = tex.rgb;
 
                 if (uFilterMode == 1) {
