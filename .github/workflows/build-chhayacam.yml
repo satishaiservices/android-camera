@@ -46,9 +46,10 @@ jobs:
             "android.permission.ACCESS_NETWORK_STATE"
             "android.permission.READ_PHONE_STATE"
           )
+          # Verify source manifest never GRANTS forbidden permissions (ignore explicit tools:node="remove" lines)
           for perm in "${FORBIDDEN[@]}"; do
-            if grep -q "$perm" "$SRC_MANIFEST"; then
-              echo "FAIL: Forbidden permission '$perm' found in $SRC_MANIFEST!"
+            if grep "$perm" "$SRC_MANIFEST" | grep -v 'tools:node="remove"' | grep -q 'uses-permission'; then
+              echo "FAIL: Forbidden permission '$perm' granted in $SRC_MANIFEST!"
               exit 1
             fi
           done
