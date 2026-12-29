@@ -1,6 +1,7 @@
 package `in`.satishyadav.chhayacam.ui.components
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -40,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +59,8 @@ fun BottomCameraBar(
     isRecording: Boolean,
     lastThumbnail: Bitmap?,
     lastCaptureIsVideo: Boolean,
+    iconRotation: Float,
+    cameraFlipCount: Int,
     onSelectMode: (CameraMode) -> Unit,
     onShutterClick: () -> Unit,
     onThumbnailClick: () -> Unit,
@@ -88,6 +92,7 @@ fun BottomCameraBar(
             ThumbnailButton(
                 thumbnail = lastThumbnail,
                 isVideo = lastCaptureIsVideo,
+                iconRotation = iconRotation,
                 onClick = onThumbnailClick
             )
 
@@ -100,7 +105,11 @@ fun BottomCameraBar(
             )
 
             // Right: Camera Flip icon
-            FlipCameraButton(onClick = onFlipCamera)
+            FlipCameraButton(
+                iconRotation = iconRotation,
+                cameraFlipCount = cameraFlipCount,
+                onClick = onFlipCamera
+            )
         }
     }
 }
@@ -147,6 +156,7 @@ private fun ModeStrip(
 private fun ThumbnailButton(
     thumbnail: Bitmap?,
     isVideo: Boolean,
+    iconRotation: Float,
     onClick: () -> Unit
 ) {
     val overlay = ChhayaTheme.overlay
@@ -167,7 +177,9 @@ private fun ThumbnailButton(
                 bitmap = imageBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { rotationZ = iconRotation }
             )
             if (isVideo) {
                 Box(
@@ -181,7 +193,9 @@ private fun ThumbnailButton(
                         imageVector = Icons.Rounded.PlayArrow,
                         contentDescription = null,
                         tint = overlay.onSurface,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier
+                            .size(14.dp)
+                            .graphicsLayer { rotationZ = iconRotation }
                     )
                 }
             }
@@ -190,7 +204,9 @@ private fun ThumbnailButton(
                 imageVector = Icons.Rounded.PhotoLibrary,
                 contentDescription = null,
                 tint = overlay.onSurfaceMuted,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier
+                    .size(22.dp)
+                    .graphicsLayer { rotationZ = iconRotation }
             )
         }
     }
@@ -269,8 +285,17 @@ private fun ShutterButton(
 }
 
 @Composable
-private fun FlipCameraButton(onClick: () -> Unit) {
+private fun FlipCameraButton(
+    iconRotation: Float,
+    cameraFlipCount: Int,
+    onClick: () -> Unit
+) {
     val overlay = ChhayaTheme.overlay
+    val flipSpin by animateFloatAsState(
+        targetValue = cameraFlipCount * 180f,
+        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+        label = "cameraFlipSpin"
+    )
     Box(
         modifier = Modifier
             .size(52.dp)
@@ -285,7 +310,9 @@ private fun FlipCameraButton(onClick: () -> Unit) {
             imageVector = Icons.Rounded.Cameraswitch,
             contentDescription = null,
             tint = overlay.onSurface,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier
+                .size(24.dp)
+                .graphicsLayer { rotationZ = iconRotation + flipSpin }
         )
     }
 }

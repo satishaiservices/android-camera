@@ -6,11 +6,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.view.OrientationEventListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.viewfinder.compose.MutableCoordinateTransformer
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -44,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,6 +77,7 @@ import `in`.satishyadav.chhayacam.R
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CameraViewModel
+import `in`.satishyadav.chhayacam.camera.OrientationHelper
 import `in`.satishyadav.chhayacam.ui.components.AboutDialog
 import `in`.satishyadav.chhayacam.ui.components.BottomCameraBar
 import `in`.satishyadav.chhayacam.ui.components.FilterTray
@@ -110,19 +117,45 @@ fun CameraScreen(
         viewModel.startRecording(withAudio = granted)
     }
 
-    // Re-check permissions when returning from system settings.
-    DisposableEffect(lifecycleOwner) {
+    // Track device orientation (0°, 90°, 180°, 270°) for capture metadata and smooth icon rotation.
+    val orientationListener = remember(context) {
+        object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                viewModel.onDeviceOrientationChanged(orientation)
+            }
+        }
+    }
+
+    // Re-check permissions & manage orientation listener across lifecycle transitions.
+    DisposableEffect(lifecycleOwner, orientationListener) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasCameraPermission = hasPermission(context, Manifest.permission.CAMERA)
-                hasAudioPermission = hasPermission(context, Manifest.permission.RECORD_AUDIO)
-                if (hasCameraPermission) {
-                    viewModel.refreshLatestMedia()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    hasCameraPermission = hasPermission(context, Manifest.permission.CAMERA)
+                    hasAudioPermission = hasPermission(context, Manifest.permission.RECORD_AUDIO)
+                    if (hasCameraPermission) {
+                        viewModel.refreshLatestMedia()
+                    }
+                    if (orientationListener.canDetectOrientation()) {
+                        orientationListener.enable()
+                    }
                 }
+
+                Lifecycle.Event.ON_PAUSE -> {
+                    orientationListener.disable()
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        if (orientationListener.canDetectOrientation()) {
+            orientationListener.enable()
+        }
+        onDispose {
+            orientationListener.disable()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -146,6 +179,29 @@ fun CameraScreen(
 
     val surfaceRequest by viewModel.surfaceRequest.collectAsStateWithLifecycle()
     val coordinateTransformer = remember { MutableCoordinateTransformer() }
+
+    // Smooth shortest-angle rotation for small viewfinder icons (never jumps 270°).
+    var targetIconRotation by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(uiState.deviceOrientationDegrees) {
+        targetIconRotation = OrientationHelper.shortestAngleTarget(
+            currentAngle = targetIconRotation,
+            deviceDegrees = uiState.deviceOrientationDegrees
+        )
+    }
+    val iconRotation by animateFloatAsState(
+        targetValue = targetIconRotation,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "iconOrientationRotation"
+    )
+
+    // Soft Coffee-toned transition veil when switching between back and front lenses.
+    val flipFade = remember { Animatable(0f) }
+    LaunchedEffect(uiState.cameraFlipCount) {
+        if (uiState.cameraFlipCount > 0) {
+            flipFade.snapTo(0.28f)
+            flipFade.animateTo(0f, animationSpec = tween(durationMillis = 260))
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -191,6 +247,15 @@ fun CameraScreen(
             )
         }
 
+        // Subtle Coffee transition fade during lens switch
+        if (flipFade.value > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(overlay.surface.copy(alpha = flipFade.value))
+            )
+        }
+
         // Softly translucent top gradient scrim (keeps icons crisp without darkening scene)
         Box(
             modifier = Modifier
@@ -229,7 +294,8 @@ fun CameraScreen(
             settingsExpanded = uiState.showSettingsMenu,
             mirrorFrontCamera = uiState.mirrorFrontCamera,
             shutterSoundEnabled = uiState.shutterSoundEnabled,
-            hardwareLevelLabel = uiState.proCapabilities.hardwareLevelLabel,
+            capabilities = uiState.proCapabilities,
+            iconRotation = iconRotation,
             onCycleTheme = viewModel::cycleThemeMode,
             onToggleFilters = viewModel::toggleFilterTray,
             onSettingsExpandedChange = viewModel::setSettingsMenuExpanded,
@@ -319,6 +385,8 @@ fun CameraScreen(
                 isRecording = uiState.isRecording,
                 lastThumbnail = uiState.lastCaptureThumbnail,
                 lastCaptureIsVideo = uiState.lastCaptureIsVideo,
+                iconRotation = iconRotation,
+                cameraFlipCount = uiState.cameraFlipCount,
                 onSelectMode = viewModel::selectMode,
                 onShutterClick = {
                     if (uiState.activeMode == CameraMode.VIDEO) {

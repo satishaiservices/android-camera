@@ -31,12 +31,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import `in`.satishyadav.chhayacam.camera.ProCapabilities
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 
@@ -47,7 +49,8 @@ fun TopCameraBar(
     settingsExpanded: Boolean,
     mirrorFrontCamera: Boolean,
     shutterSoundEnabled: Boolean,
-    hardwareLevelLabel: String,
+    capabilities: ProCapabilities,
+    iconRotation: Float,
     onCycleTheme: () -> Unit,
     onToggleFilters: () -> Unit,
     onSettingsExpandedChange: (Boolean) -> Unit,
@@ -69,6 +72,7 @@ fun TopCameraBar(
         // Left: Compact 3-state Theme Toggle (Auto "A" / Day Sun / Night Moon)
         ThemeTogglePill(
             themeMode = themeMode,
+            iconRotation = iconRotation,
             onClick = onCycleTheme
         )
 
@@ -94,7 +98,9 @@ fun TopCameraBar(
                     imageVector = Icons.Rounded.Palette,
                     contentDescription = null,
                     tint = if (filterActive) overlay.activeChipContent else overlay.onSurface,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = iconRotation }
                 )
             }
 
@@ -116,7 +122,9 @@ fun TopCameraBar(
                         imageVector = Icons.Rounded.MoreVert,
                         contentDescription = null,
                         tint = overlay.onSurface,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier
+                            .size(20.dp)
+                            .graphicsLayer { rotationZ = iconRotation }
                     )
                 }
 
@@ -179,14 +187,31 @@ fun TopCameraBar(
                     HorizontalDivider(color = overlay.controlBorder)
                     DropdownMenuItem(
                         text = {
+                            val rawSummary = if (capabilities.supportsRawAbove720p) {
+                                "RAW: ${capabilities.maxRawResolution?.formatLabel() ?: "Yes"}"
+                            } else {
+                                "RAW >720p: Unavailable"
+                            }
                             Text(
-                                text = "Sensor level: $hardwareLevelLabel",
+                                text = "Sensor: ${capabilities.hardwareLevelLabel} · $rawSummary",
                                 color = overlay.onSurfaceMuted,
                                 style = MaterialTheme.typography.bodySmall
                             )
                         },
                         onClick = { onSettingsExpandedChange(false) }
                     )
+                    capabilities.maxJpegResolution?.let { jpeg ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Max resolution: ${jpeg.formatLabel()}",
+                                    color = overlay.onSurfaceMuted,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            onClick = { onSettingsExpandedChange(false) }
+                        )
+                    }
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -216,7 +241,8 @@ fun TopCameraBar(
                     color = overlay.onSurface,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    lineHeight = 14.sp
+                    lineHeight = 14.sp,
+                    modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
                 )
             }
         }
@@ -226,6 +252,7 @@ fun TopCameraBar(
 @Composable
 private fun ThemeTogglePill(
     themeMode: ThemeMode,
+    iconRotation: Float,
     onClick: () -> Unit
 ) {
     val overlay = ChhayaTheme.overlay
@@ -251,21 +278,26 @@ private fun ThemeTogglePill(
                 color = overlay.onSurface,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
-                lineHeight = 15.sp
+                lineHeight = 15.sp,
+                modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
             )
 
             ThemeMode.DAY -> Icon(
                 imageVector = Icons.Rounded.LightMode,
                 contentDescription = null,
                 tint = overlay.onSurface,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier
+                    .size(19.dp)
+                    .graphicsLayer { rotationZ = iconRotation }
             )
 
             ThemeMode.NIGHT -> Icon(
                 imageVector = Icons.Rounded.DarkMode,
                 contentDescription = null,
                 tint = overlay.onSurface,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier
+                    .size(19.dp)
+                    .graphicsLayer { rotationZ = iconRotation }
             )
         }
     }

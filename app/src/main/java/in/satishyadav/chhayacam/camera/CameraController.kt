@@ -2,12 +2,14 @@ package `in`.satishyadav.chhayacam.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaActionSound
 import android.net.Uri
 import android.provider.MediaStore
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -71,6 +73,7 @@ class CameraController(
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
+    private var currentTargetRotation: Int = Surface.ROTATION_0
 
     private val shutterSound: MediaActionSound by lazy {
         MediaActionSound().apply {
@@ -78,6 +81,22 @@ class CameraController(
             load(MediaActionSound.START_VIDEO_RECORDING)
             load(MediaActionSound.STOP_VIDEO_RECORDING)
         }
+    }
+
+    /**
+     * Dynamically updates capture output rotation from OrientationEventListener so every
+     * portrait and landscape photo/video saves right-side up.
+     */
+    fun updateDeviceOrientation(snappedDegrees: Int) {
+        val rotation = when (((snappedDegrees % 360) + 360) % 360) {
+            90 -> Surface.ROTATION_270
+            180 -> Surface.ROTATION_180
+            270 -> Surface.ROTATION_90
+            else -> Surface.ROTATION_0
+        }
+        currentTargetRotation = rotation
+        imageCapture?.targetRotation = rotation
+        videoCapture?.targetRotation = rotation
     }
 
     suspend fun bind(
@@ -89,6 +108,9 @@ class CameraController(
         val provider = cameraProvider ?: ProcessCameraProvider.getInstance(context)
             .await(mainExecutor)
             .also { cameraProvider = it }
+
+        // Always unbind previous lens/mode use cases before rebinding to prevent stale sessions.
+        provider.unbindAll()
 
         val extManager = extensionsManager ?: try {
             ExtensionsManager.getInstanceAsync(context, provider)
@@ -125,13 +147,16 @@ class CameraController(
             else -> baseSelector
         }
 
-        val preview = Preview.Builder().build().apply {
-            setSurfaceProvider(mainExecutor) { request ->
-                _surfaceRequest.value = request
+        // Activity is portrait-locked, so Preview keeps display rotation (ROTATION_0) while
+        // ImageCapture and VideoCapture track physical device rotation dynamically.
+        val preview = Preview.Builder()
+            .setTargetRotation(Surface.ROTATION_0)
+            .build()
+            .apply {
+                setSurfaceProvider(mainExecutor) { request ->
+                    _surfaceRequest.value = request
+                }
             }
-        }
-
-        provider.unbindAll()
 
         val boundCamera: Camera = if (mode == CameraMode.VIDEO) {
             val qualitySelector = QualitySelector.fromOrderedList(
@@ -141,13 +166,16 @@ class CameraController(
             val recorder = Recorder.Builder()
                 .setQualitySelector(qualitySelector)
                 .build()
-            val vc = VideoCapture.withOutput(recorder)
+            val vc = VideoCapture.withOutput(recorder).apply {
+                targetRotation = currentTargetRotation
+            }
             imageCapture = null
             videoCapture = vc
             provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, vc)
         } else {
             val capture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setTargetRotation(currentTargetRotation)
                 .build()
             videoCapture = null
             imageCapture = capture
@@ -156,7 +184,7 @@ class CameraController(
 
         activeCamera = boundCamera
         val zoomState = boundCamera.cameraInfo.zoomState.value
-        val capabilities = readProCapabilities(boundCamera)
+        val capabilities = readProCapabilities(boundCamera, lensFacing)
 
         // Ensure front mirror metadata is honored only when taking photos; keep preview natural.
         if (mode != CameraMode.PRO) {
@@ -172,11 +200,11 @@ class CameraController(
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun readProCapabilities(camera: Camera): ProCapabilities {
+    private fun readProCapabilities(camera: Camera, lensFacing: Int): ProCapabilities {
         val info2 = try {
             Camera2CameraInfo.from(camera.cameraInfo)
         } catch (_: Exception) {
-            return ProCapabilities()
+            return ProCapabilities(lensFacing = lensFacing)
         }
 
         val hwLevel = when (info2.getCameraCharacteristic(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
@@ -192,6 +220,22 @@ class CameraController(
         val supportsManual = capabilities?.contains(
             CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
         ) == true
+        val hasRawCapability = capabilities?.contains(
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW
+        ) == true
+
+        val streamMap = info2.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val rawSizes = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.map { SensorSize(it.width, it.height) }
+            .orEmpty()
+        val rawGate = RawCapabilityGate.evaluate(
+            hasRawCapability = hasRawCapability,
+            rawOutputSizes = rawSizes
+        )
+
+        val maxJpeg = streamMap?.getOutputSizes(ImageFormat.JPEG)
+            ?.map { SensorSize(it.width, it.height) }
+            ?.maxByOrNull { it.pixelArea }
 
         val isoRange = info2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val expRange = info2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
@@ -202,8 +246,13 @@ class CameraController(
         val evStep = exposureState.exposureCompensationStep.toFloat().let { if (it > 0f) it else 0.5f }
 
         return ProCapabilities(
+            lensFacing = lensFacing,
             hardwareLevelLabel = hwLevel,
             supportsManualSensor = supportsManual && isoRange != null && expRange != null,
+            hasRawCapability = rawGate.hasRawCapability,
+            supportsRawAbove720p = rawGate.supportsRawAbove720p,
+            maxRawResolution = rawGate.maxRawSize,
+            maxJpegResolution = maxJpeg,
             isoMin = isoRange?.lower ?: 100,
             isoMax = isoRange?.upper ?: 1600,
             exposureTimeMinNs = expRange?.lower ?: 1_000_000L,

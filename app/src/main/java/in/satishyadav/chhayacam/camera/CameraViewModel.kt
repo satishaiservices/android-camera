@@ -52,33 +52,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     lensFacing = snapshot.lensFacing,
                     mirrorFrontCamera = snapshot.mirrorFrontCamera
                 )
-                val initialPro = snapshot.proSettings.copy(
-                    iso = snapshot.proSettings.iso.coerceIn(
-                        info.proCapabilities.isoMin,
-                        info.proCapabilities.isoMax
-                    ),
-                    exposureTimeNs = snapshot.proSettings.exposureTimeNs.coerceIn(
-                        info.proCapabilities.exposureTimeMinNs,
-                        info.proCapabilities.exposureTimeMaxNs
-                    ),
-                    evIndex = snapshot.proSettings.evIndex.coerceIn(
-                        info.proCapabilities.evMin,
-                        info.proCapabilities.evMax
+                _uiState.update { current ->
+                    val withCapabilities = LensSwitchEvaluator.onLensCapabilitiesProbed(
+                        current = current,
+                        probedCapabilities = info.proCapabilities
                     )
-                )
-                _uiState.update {
-                    it.copy(
+                    withCapabilities.copy(
                         extensionActiveLabel = info.extensionActiveLabel,
                         minZoomRatio = info.minZoomRatio,
                         maxZoomRatio = info.maxZoomRatio,
                         zoomRatio = 1f.coerceIn(info.minZoomRatio, info.maxZoomRatio),
-                        proCapabilities = info.proCapabilities,
-                        proSettings = initialPro,
                         cameraError = null
                     )
                 }
-                if (snapshot.activeMode == CameraMode.PRO) {
-                    cameraController.applyProSettings(initialPro, info.proCapabilities)
+                val updated = _uiState.value
+                if (updated.activeMode == CameraMode.PRO) {
+                    cameraController.applyProSettings(updated.proSettings, updated.proCapabilities)
                 }
             } catch (e: Exception) {
                 _uiState.update {
@@ -108,13 +97,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isRecording) {
             stopRecording()
         }
-        _uiState.update {
-            val next = if (it.lensFacing == CameraSelector.LENS_FACING_BACK) {
+        _uiState.update { current ->
+            val next = if (current.lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
             } else {
                 CameraSelector.LENS_FACING_BACK
             }
-            it.copy(lensFacing = next)
+            LensSwitchEvaluator.onLensSwitchRequested(current, next)
+        }
+    }
+
+    fun onDeviceOrientationChanged(rawDegrees: Int) {
+        val current = _uiState.value.deviceOrientationDegrees
+        val snapped = OrientationHelper.snapDegrees(rawDegrees, current)
+        if (snapped != current) {
+            _uiState.update { it.copy(deviceOrientationDegrees = snapped) }
+            cameraController.updateDeviceOrientation(snapped)
         }
     }
 
