@@ -25,11 +25,16 @@ enum class ExtraMode(val label: String, val subtitle: String) {
     SLOW_MOTION("Slow Motion", "High-speed 120fps+ capture")
 }
 
+enum class WatermarkPlacement {
+    BOTTOM_LEFT
+}
+
 data class WatermarkSettings(
     val enabled: Boolean = false,
     val customText: String = "ChhayaCam",
     val includeDateTime: Boolean = true,
-    val includeDeviceName: Boolean = false
+    val includeDeviceName: Boolean = false,
+    val placement: WatermarkPlacement = WatermarkPlacement.BOTTOM_LEFT
 ) {
     fun buildStampLine(dateTimeText: String, deviceName: String): String {
         val parts = buildList {
@@ -40,6 +45,29 @@ data class WatermarkSettings(
         }
         return parts.joinToString(" · ")
     }
+}
+
+/**
+ * Pure capability-gating helpers shared by Compose UI and unit tests so unsupported
+ * hardware controls/modes gracefully disable with zero risk of Android 10–12 crashes.
+ */
+object HardwareCapabilityGate {
+    fun isProTabSupported(
+        tab: ProControlTab,
+        caps: ProCapabilities,
+        rawToggleAvailable: Boolean
+    ): Boolean = when (tab) {
+        ProControlTab.ISO, ProControlTab.SHUTTER -> caps.supportsManualSensor
+        ProControlTab.FOCUS -> caps.minFocusDistance > 0f
+        ProControlTab.WB -> caps.availableWbPresets.size > 1 || caps.supportsManualAwbKelvin
+        ProControlTab.EV -> caps.evMax > caps.evMin || caps.supportsAeLock
+        ProControlTab.EDGE -> caps.availableEdgeModes.isNotEmpty()
+        ProControlTab.NR -> caps.availableNoiseReductionModes.isNotEmpty()
+        ProControlTab.RAW -> rawToggleAvailable
+    }
+
+    fun isExtraModeSupported(mode: ExtraMode, caps: ProCapabilities): Boolean =
+        mode in caps.availableExtraModes
 }
 
 data class MediaItem(

@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import `in`.satishyadav.chhayacam.camera.CaptureFormat
 import `in`.satishyadav.chhayacam.camera.EdgeModeOption
+import `in`.satishyadav.chhayacam.camera.HardwareCapabilityGate
 import `in`.satishyadav.chhayacam.camera.HistogramData
 import `in`.satishyadav.chhayacam.camera.KelvinToRggb
 import `in`.satishyadav.chhayacam.camera.NoiseReductionOption
@@ -144,7 +145,7 @@ fun ProControlPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 visibleTabs.forEach { tab ->
-                    val supported = isTabSupported(tab, capabilities, rawToggleAvailable)
+                    val supported = HardwareCapabilityGate.isProTabSupported(tab, capabilities, rawToggleAvailable)
                     val selected = tab == activeTab
                     CompactProChip(
                         label = if (supported) tab.label else "${tab.label}·N/A",
@@ -213,20 +214,6 @@ fun ProControlPanel(
             }
         }
     }
-}
-
-private fun isTabSupported(
-    tab: ProControlTab,
-    caps: ProCapabilities,
-    rawToggleAvailable: Boolean
-): Boolean = when (tab) {
-    ProControlTab.ISO, ProControlTab.SHUTTER -> caps.supportsManualSensor
-    ProControlTab.FOCUS -> caps.minFocusDistance > 0f
-    ProControlTab.WB -> caps.availableWbPresets.size > 1 || caps.supportsManualAwbKelvin
-    ProControlTab.EV -> caps.evMax > caps.evMin || caps.supportsAeLock
-    ProControlTab.EDGE -> caps.availableEdgeModes.isNotEmpty()
-    ProControlTab.NR -> caps.availableNoiseReductionModes.isNotEmpty()
-    ProControlTab.RAW -> rawToggleAvailable
 }
 
 @Composable

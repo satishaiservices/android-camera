@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CaptureFormat
 import `in`.satishyadav.chhayacam.camera.ExtraMode
+import `in`.satishyadav.chhayacam.camera.HardwareCapabilityGate
 import `in`.satishyadav.chhayacam.camera.SensorSize
 import `in`.satishyadav.chhayacam.camera.VideoProfileOption
 import `in`.satishyadav.chhayacam.camera.WatermarkSettings
@@ -120,7 +121,7 @@ fun SettingsScreen(
             // 1. Extra Modes
             SettingsCard(title = "Extra Modes") {
                 ExtraMode.entries.forEachIndexed { idx, mode ->
-                    val supported = mode in caps.availableExtraModes
+                    val supported = HardwareCapabilityGate.isExtraModeSupported(mode, caps)
                     val icon = when (mode) {
                         ExtraMode.QR_SCANNER -> Icons.Rounded.QrCodeScanner
                         ExtraMode.DOCUMENT_SCANNER -> Icons.Rounded.DocumentScanner

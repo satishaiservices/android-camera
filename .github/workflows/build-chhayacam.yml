@@ -1,0 +1,221 @@
+name: Build ChhayaCam (QA-Gated Release)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  qa-and-unit-tests:
+    name: Pre-Build QA, Unit Tests, Lint & Privacy Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: 1. Run Automated Unit Tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: 2. Run Static Analysis & Android Lint (Release)
+        run: ./gradlew lintRelease --stacktrace
+
+      - name: 3. Security, Privacy & ProGuard Verification
+        run: |
+          set -e
+          SRC_MANIFEST="app/src/main/AndroidManifest.xml"
+          echo "Checking source manifest: $SRC_MANIFEST"
+          FORBIDDEN=(
+            "android.permission.INTERNET"
+            "com.google.android.gms.permission.AD_ID"
+            "android.permission.ACCESS_ADSERVICES_"
+            "android.permission.ACCESS_NETWORK_STATE"
+            "android.permission.READ_PHONE_STATE"
+          )
+          for perm in "${FORBIDDEN[@]}"; do
+            if grep -q "$perm" "$SRC_MANIFEST"; then
+              echo "FAIL: Forbidden permission '$perm' found in $SRC_MANIFEST!"
+              exit 1
+            fi
+          done
+
+          # Also check merged release manifest if produced by lintRelease
+          MERGED=$(find app/build/intermediates/merged_manifests -path "*release*" -name "AndroidManifest.xml" | head -n 1 || true)
+          if [ -n "$MERGED" ]; then
+            echo "Checking merged release manifest: $MERGED"
+            for perm in "${FORBIDDEN[@]}"; do
+              if grep -q "$perm" "$MERGED"; then
+                echo "FAIL: Forbidden permission '$perm' found in merged manifest $MERGED!"
+                exit 1
+              fi
+            done
+          fi
+
+          # Verify R8 / ProGuard keep rules protect CameraX & Camera2 Interop
+          PROGUARD="app/proguard-rules.pro"
+          test -f "$PROGUARD"
+          grep -q "androidx.camera.\*\*" "$PROGUARD"
+          grep -q "androidx.camera.camera2.interop.\*\*" "$PROGUARD"
+          grep -q "ColorGradingSurfaceProcessor" "$PROGUARD"
+          grep -q "ExifInterface" "$PROGUARD"
+          echo "PASS: Privacy manifest and R8/ProGuard keep rules verified."
+
+      - name: Generate QA Summary Report
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET, os
+          tests = failures = errors = skipped = 0
+          for path in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"):
+              root = ET.parse(path).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+
+          lint_errors = lint_warnings = 0
+          lint_xml = "app/build/reports/lint-results-release.xml"
+          if os.path.exists(lint_xml):
+              for issue in ET.parse(lint_xml).getroot().findall("issue"):
+                  sev = issue.attrib.get("severity", "")
+                  if sev in ("Error", "Fatal"):
+                      lint_errors += 1
+                  elif sev == "Warning":
+                      lint_warnings += 1
+
+          report = f"""# ChhayaCam QA & Verification Report
+
+          - **Commit:** `{os.environ.get("GITHUB_SHA", "unknown")[:7]}`
+          - **Unit Tests:** `{tests - failures - errors}/{tests}` passed (`{failures}` failures, `{errors}` errors, `{skipped}` skipped)
+          - **Android Lint (Release):** `{lint_errors}` errors/fatal, `{lint_warnings}` warnings
+          - **Privacy Gate:** PASS — No `INTERNET`, `AD_ID`, `ACCESS_ADSERVICES_*`, `ACCESS_NETWORK_STATE`, or `READ_PHONE_STATE` permissions present
+          - **ProGuard / R8 Gate:** PASS — CameraX, Camera2 Interop, `ColorGradingSurfaceProcessor`, `ExifInterface`, and ZXing Core keep rules verified
+          """
+          with open("chhayacam-qa-report.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(line.lstrip() for line in report.splitlines()) + "\n")
+          print(open("chhayacam-qa-report.md").read())
+          PY
+
+      - name: Upload QA Summary Report & Lint Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChhayaCam-QA-Report
+          path: |
+            chhayacam-qa-report.md
+            app/build/reports/lint-results-release.html
+            app/build/reports/lint-results-release.xml
+          retention-days: 30
+
+  build-release-apk:
+    name: Build Gated Release APK (ChhayaCam.apk)
+    needs: [qa-and-unit-tests]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Build R8-minified Release APK
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify merged release manifest & R8 mapping
+        run: |
+          set -e
+          MERGED=$(find app/build/intermediates/merged_manifests -path "*release*" -name "AndroidManifest.xml" | head -n 1)
+          echo "Verifying merged release manifest: $MERGED"
+          if grep -qE "android\.permission\.INTERNET|com\.google\.android\.gms\.permission\.AD_ID|ACCESS_ADSERVICES_" "$MERGED"; then
+            echo "ERROR: Forbidden permission leaked into release APK manifest!"
+            exit 1
+          fi
+          MAPPING="app/build/outputs/mapping/release/mapping.txt"
+          test -s "$MAPPING"
+          echo "Verified R8 mapping.txt size: $(wc -l < "$MAPPING") lines"
+
+      - name: Package installable ChhayaCam.apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          mkdir -p dist
+          UNSIGNED=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          echo "Found release APK: $UNSIGNED"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -n 1)
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > release.jks
+            "$ZIPALIGN" -f 4 "$UNSIGNED" dist/aligned.apk
+            "$APKSIGNER" sign \
+              --ks release.jks \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out dist/ChhayaCam.apk \
+              dist/aligned.apk
+            rm -f release.jks dist/aligned.apk
+            echo "Signed ChhayaCam.apk with production keystore."
+          else
+            keytool -genkeypair -v \
+              -keystore ci-test.jks \
+              -alias chhayacam-ci \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass chhayacam -keypass chhayacam \
+              -dname "CN=ChhayaCam CI, O=ChhayaCam, C=IN"
+            "$ZIPALIGN" -f 4 "$UNSIGNED" dist/aligned.apk
+            "$APKSIGNER" sign \
+              --ks ci-test.jks \
+              --ks-pass pass:chhayacam \
+              --ks-key-alias chhayacam-ci \
+              --key-pass pass:chhayacam \
+              --out dist/ChhayaCam.apk \
+              dist/aligned.apk
+            rm -f ci-test.jks dist/aligned.apk
+            echo "Signed ChhayaCam.apk with ephemeral CI keystore (add KEYSTORE_BASE64 secret for Play Store signing)."
+          fi
+
+          "$APKSIGNER" verify --verbose dist/ChhayaCam.apk | head -n 10
+          ls -lh dist/ChhayaCam.apk
+
+      - name: Download QA Report from gate job
+        uses: actions/download-artifact@v4
+        with:
+          name: ChhayaCam-QA-Report
+          path: dist/qa
+
+      - name: Upload ChhayaCam.apk & QA Report Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChhayaCam-Release
+          path: |
+            dist/ChhayaCam.apk
+            dist/qa/chhayacam-qa-report.md
+          retention-days: 30

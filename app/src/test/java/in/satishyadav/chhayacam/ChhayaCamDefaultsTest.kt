@@ -4,8 +4,10 @@ import androidx.camera.core.CameraSelector
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CaptureFormat
+import `in`.satishyadav.chhayacam.camera.ExtraMode
 import `in`.satishyadav.chhayacam.camera.FilmFilter
 import `in`.satishyadav.chhayacam.camera.FlashSetting
+import `in`.satishyadav.chhayacam.camera.HardwareCapabilityGate
 import `in`.satishyadav.chhayacam.camera.KelvinToRggb
 import `in`.satishyadav.chhayacam.camera.LensSwitchEvaluator
 import `in`.satishyadav.chhayacam.camera.OrientationHelper
@@ -16,7 +18,9 @@ import `in`.satishyadav.chhayacam.camera.RawCapabilityGate
 import `in`.satishyadav.chhayacam.camera.SensorSize
 import `in`.satishyadav.chhayacam.camera.VideoProfileHelper
 import `in`.satishyadav.chhayacam.camera.VideoProfileOption
+import `in`.satishyadav.chhayacam.camera.WatermarkPlacement
 import `in`.satishyadav.chhayacam.camera.WatermarkSettings
+import `in`.satishyadav.chhayacam.camera.WhiteBalancePreset
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,25 +44,65 @@ class ChhayaCamDefaultsTest {
     }
 
     @Test
-    fun filmFilterCatalogHasAll15UniqueShaderLooks() {
+    fun filmFilterCatalogAndSelectionStateWorkAccurately() {
         val filters = FilmFilter.entries
         assertEquals(15, filters.size)
         assertEquals((0..14).toList(), filters.map { it.shaderIndex })
-        assertEquals(FilmFilter.ORIGINAL, filters.first())
+        assertEquals(FilmFilter.ORIGINAL, CameraUiState().activeFilter)
+
+        val selectedBw = CameraUiState().copy(activeFilter = FilmFilter.BW_MONO)
+        assertEquals(FilmFilter.BW_MONO, selectedBw.activeFilter)
+        assertEquals(1, selectedBw.activeFilter.shaderIndex)
+
         assertEquals("Old Film B&W", filters[13].label)
         assertEquals("Vintage B&W", filters[14].label)
+    }
+
+    @Test
+    fun hardwareCapabilityFallbackDisablesUnsupportedProSlidersAndExtraModes() {
+        // Simulate an older LEGACY Android 10 sensor with no manual controls, no RAW, no Slow-Mo, no Time-Lapse
+        val legacyCaps = ProCapabilities(
+            lensFacing = CameraSelector.LENS_FACING_BACK,
+            hardwareLevelLabel = "LEGACY",
+            hasFlashUnit = false,
+            supportsManualSensor = false,
+            supportsAeLock = false,
+            supportsManualAwbKelvin = false,
+            availableWbPresets = listOf(WhiteBalancePreset.AUTO),
+            availableEdgeModes = emptyList(),
+            availableNoiseReductionModes = emptyList(),
+            hasRawCapability = false,
+            supportsRawAbove720p = false,
+            minFocusDistance = 0f,
+            evMin = 0,
+            evMax = 0,
+            availableExtraModes = setOf(ExtraMode.QR_SCANNER, ExtraMode.DOCUMENT_SCANNER, ExtraMode.PANORAMA),
+            slowMotionFpsLabel = null
+        )
+
+        // All unsupported Pro sliders MUST gracefully report false
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.ISO, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.SHUTTER, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.FOCUS, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.WB, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.EV, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.EDGE, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.NR, legacyCaps, false))
+        assertFalse(HardwareCapabilityGate.isProTabSupported(ProControlTab.RAW, legacyCaps, false))
+
+        // Unsupported Slow Motion & Time-Lapse gracefully disabled
+        assertTrue(HardwareCapabilityGate.isExtraModeSupported(ExtraMode.QR_SCANNER, legacyCaps))
+        assertFalse(HardwareCapabilityGate.isExtraModeSupported(ExtraMode.SLOW_MOTION, legacyCaps))
+        assertFalse(HardwareCapabilityGate.isExtraModeSupported(ExtraMode.TIME_LAPSE, legacyCaps))
     }
 
     @Test
     fun videoProfileHelperGates30And60FpsAccurately() {
         val rangesWith60 = listOf(15 to 30, 30 to 30, 60 to 60)
         // 1080p with 16.6ms min frame duration supports both 30 and 60fps
-        val fhdFps = VideoProfileHelper.buildSupportedFps(rangesWith60, 16_666_667L)
-        assertEquals(true to true, fhdFps)
-
-        // 4K with 33.3ms min frame duration supports 30fps ONLY (60fps blocked)
-        val uhdFps = VideoProfileHelper.buildSupportedFps(rangesWith60, 33_333_333L)
-        assertEquals(true to false, uhdFps)
+        assertEquals(true to true, VideoProfileHelper.buildSupportedFps(rangesWith60, 16_666_667L))
+        // 4K with 33.3ms min frame duration supports 30fps ONLY (4K60 blocked)
+        assertEquals(true to false, VideoProfileHelper.buildSupportedFps(rangesWith60, 33_333_333L))
 
         val profiles = listOf(
             VideoProfileOption(SensorSize(1280, 720), supports30Fps = true, supports60Fps = true),
@@ -71,12 +115,46 @@ class ChhayaCamDefaultsTest {
     }
 
     @Test
-    fun volumeShutterDefaultsOnAndFlashCyclesProperly() {
-        assertTrue(CameraUiState().volumeKeyShutterEnabled)
+    fun defaultsAndWatermarkBottomLeftPlacementAreCorrect() {
+        val state = CameraUiState()
+        // Controls
+        assertTrue(state.volumeKeyShutterEnabled)
+        // Privacy & Storage
+        assertFalse(state.gpsLocationTagEnabled)
+        assertFalse(state.watermarkSettings.enabled)
+        assertEquals(WatermarkPlacement.BOTTOM_LEFT, state.watermarkSettings.placement)
+        // Framing aids
+        assertFalse(state.gridRuleOfThirdsEnabled)
+        assertFalse(state.gridGoldenRatioEnabled)
+        assertFalse(state.horizonLevelerEnabled)
+        // Flash cycling
         assertEquals(FlashSetting.ON, FlashSetting.AUTO.next())
         assertEquals(FlashSetting.OFF, FlashSetting.ON.next())
         assertEquals(FlashSetting.TORCH, FlashSetting.OFF.next())
         assertEquals(FlashSetting.AUTO, FlashSetting.TORCH.next())
+    }
+
+    @Test
+    fun watermarkBuildsCleanBottomLeftStampText() {
+        val wm = WatermarkSettings(
+            enabled = true,
+            customText = "Satish Yadav",
+            includeDateTime = true,
+            includeDeviceName = true,
+            placement = WatermarkPlacement.BOTTOM_LEFT
+        )
+        assertEquals(WatermarkPlacement.BOTTOM_LEFT, wm.placement)
+        assertEquals(
+            "Satish Yadav · Nokia 8.1 · 29 Dec 2026",
+            wm.buildStampLine("29 Dec 2026", "Nokia 8.1")
+        )
+        val textOnly = WatermarkSettings(
+            enabled = true,
+            customText = "ChhayaCam",
+            includeDateTime = false,
+            includeDeviceName = false
+        )
+        assertEquals("ChhayaCam", textOnly.buildStampLine("29 Dec 2026", "Nokia 8.1"))
     }
 
     @Test
@@ -200,38 +278,6 @@ class ChhayaCamDefaultsTest {
         val shade = KelvinToRggb.calculate(7500)
         assertTrue(tungsten.blue > tungsten.red)
         assertTrue(shade.red > shade.blue)
-    }
-
-    @Test
-    fun framingAidsGpsAndWatermarkDefaultOff() {
-        val state = CameraUiState()
-        assertFalse(state.gridRuleOfThirdsEnabled)
-        assertFalse(state.gridGoldenRatioEnabled)
-        assertFalse(state.horizonLevelerEnabled)
-        assertFalse(state.gpsLocationTagEnabled)
-        assertFalse(state.watermarkSettings.enabled)
-        assertTrue(state.volumeKeyShutterEnabled)
-    }
-
-    @Test
-    fun watermarkBuildsCleanBottomLeftStampText() {
-        val wm = WatermarkSettings(
-            enabled = true,
-            customText = "Satish Yadav",
-            includeDateTime = true,
-            includeDeviceName = true
-        )
-        assertEquals(
-            "Satish Yadav · Nokia 8.1 · 29 Dec 2026",
-            wm.buildStampLine("29 Dec 2026", "Nokia 8.1")
-        )
-        val textOnly = WatermarkSettings(
-            enabled = true,
-            customText = "ChhayaCam",
-            includeDateTime = false,
-            includeDeviceName = false
-        )
-        assertEquals("ChhayaCam", textOnly.buildStampLine("29 Dec 2026", "Nokia 8.1"))
     }
 
     @Test

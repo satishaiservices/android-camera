@@ -48,6 +48,14 @@ android {
         buildConfig = true
     }
 
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = true
+        xmlReport = true
+        htmlReport = true
+        // Keep security, leak, and permission checks strictly enforced.
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

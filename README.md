@@ -26,7 +26,11 @@ Native offline-first Android camera app built with **Kotlin**, **Jetpack Compose
 
 ## Build (GitHub Actions CI / Zero Local Footprint)
 
-The repository includes an official Gradle `8.14.3` wrapper (`distributionSha256Sum` verified) and a GitHub Actions workflow at [.github/workflows/android-ci.yml](.github/workflows/android-ci.yml) that builds and tests the Debug APK on JDK 17 and verifies that `android.permission.INTERNET` is absent from the merged manifest.
+The repository includes an official Gradle `8.14.3` wrapper (`distributionSha256Sum` verified) and a QA-gated GitHub Actions CI/CD workflow at [.github/workflows/build-chhayacam.yml](.github/workflows/build-chhayacam.yml) that runs:
+1. Automated unit tests (`./gradlew testDebugUnitTest`)
+2. Android Lint static analysis (`./gradlew lintRelease`)
+3. Security, privacy (zero `INTERNET` / `AD_ID` / tracking permissions), and R8/ProGuard verification
+4. Gated release build (`build-release-apk`, `needs: [qa-and-unit-tests]`) producing `ChhayaCam.apk` + `chhayacam-qa-report.md`
 
 ```bash
 ./gradlew testDebugUnitTest assembleDebug
