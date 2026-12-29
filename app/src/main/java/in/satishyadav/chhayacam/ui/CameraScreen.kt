@@ -79,6 +79,7 @@ import `in`.satishyadav.chhayacam.R
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CameraViewModel
+import `in`.satishyadav.chhayacam.camera.FilmFilter
 import `in`.satishyadav.chhayacam.camera.OrientationHelper
 import `in`.satishyadav.chhayacam.ui.components.AboutDialog
 import `in`.satishyadav.chhayacam.ui.components.BottomCameraBar
@@ -88,6 +89,7 @@ import `in`.satishyadav.chhayacam.ui.components.HistogramOverlay
 import `in`.satishyadav.chhayacam.ui.components.ProControlPanel
 import `in`.satishyadav.chhayacam.ui.components.RecordingTimerBadge
 import `in`.satishyadav.chhayacam.ui.components.TopCameraBar
+import `in`.satishyadav.chhayacam.ui.components.VideoControlBar
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
 
 @Composable
@@ -122,7 +124,6 @@ fun CameraScreen(
         viewModel.startRecording(withAudio = granted)
     }
 
-    // Track device orientation (0°, 90°, 180°, 270°) for capture metadata and smooth icon rotation.
     val orientationListener = remember(context) {
         object : OrientationEventListener(context) {
             override fun onOrientationChanged(orientation: Int) {
@@ -131,7 +132,6 @@ fun CameraScreen(
         }
     }
 
-    // Re-check permissions & manage orientation listener across lifecycle transitions.
     DisposableEffect(lifecycleOwner, orientationListener) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -184,7 +184,6 @@ fun CameraScreen(
         }
     }
 
-    // Hardware Volume Up / Down shutter trigger
     LaunchedEffect(volumeShutterTrigger) {
         if (volumeShutterTrigger > 0 && hasCameraPermission && !uiState.showAboutDialog) {
             handleShutterAction()
@@ -202,12 +201,18 @@ fun CameraScreen(
 
     val analysisActive = uiState.activeMode == CameraMode.PRO &&
         (uiState.histogramEnabled || uiState.focusPeakingEnabled)
+    // Rebind only when transitioning between Original (no GPU effect) and any graded film filter;
+    // switching among the 14 graded filters updates the live GLSL uniform instantly with zero rebind.
+    val gpuEffectActive = uiState.activeFilter != FilmFilter.ORIGINAL
 
     LaunchedEffect(
         uiState.activeMode,
         uiState.lensFacing,
         uiState.captureFormat,
         uiState.selectedPhotoResolution,
+        uiState.selectedVideoResolution,
+        uiState.selectedVideoFps,
+        gpuEffectActive,
         analysisActive,
         hasCameraPermission
     ) {
@@ -219,7 +224,6 @@ fun CameraScreen(
     val focusPeakingBitmap by viewModel.focusPeakingBitmap.collectAsStateWithLifecycle()
     val coordinateTransformer = remember { MutableCoordinateTransformer() }
 
-    // Smooth shortest-angle rotation for small viewfinder icons (never jumps 270°).
     var targetIconRotation by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(uiState.deviceOrientationDegrees) {
         targetIconRotation = OrientationHelper.shortestAngleTarget(
@@ -233,7 +237,6 @@ fun CameraScreen(
         label = "iconOrientationRotation"
     )
 
-    // Soft Coffee-toned transition veil when switching between back and front lenses.
     val flipFade = remember { Animatable(0f) }
     LaunchedEffect(uiState.cameraFlipCount) {
         if (uiState.cameraFlipCount > 0) {
@@ -247,7 +250,7 @@ fun CameraScreen(
             .fillMaxSize()
             .background(overlay.surface)
     ) {
-        // Full-bleed distraction-free camera viewfinder
+        // Full-bleed distraction-free camera viewfinder (filters rendered via GPU CameraEffect)
         surfaceRequest?.let { request ->
             CameraXViewfinder(
                 surfaceRequest = request,
@@ -290,15 +293,6 @@ fun CameraScreen(
             }
         }
 
-        // Optional non-destructive Coffee look tint overlay when a preset is selected
-        if (uiState.activePreset.tintAlpha > 0f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(uiState.activePreset.tintColor.copy(alpha = uiState.activePreset.tintAlpha))
-            )
-        }
-
         // Subtle Coffee transition fade during lens switch
         if (flipFade.value > 0f) {
             Box(
@@ -334,21 +328,20 @@ fun CameraScreen(
                 )
         )
 
-        // Subtle focus reticle shown briefly after tap-to-focus
         uiState.focusPoint?.let { pt ->
             FocusReticle(point = pt, color = overlay.focusReticle)
         }
 
-        // Top Bar: Theme toggle (left), Flash + Filters + Settings + small circular "i" (right)
         TopCameraBar(
             themeMode = uiState.themeMode,
             flashSetting = uiState.flashSetting,
-            filterActive = uiState.showFilterTray || uiState.activePreset.tintAlpha > 0f,
+            filterActive = uiState.showFilterTray || gpuEffectActive,
             settingsExpanded = uiState.showSettingsMenu,
             mirrorFrontCamera = uiState.mirrorFrontCamera,
             shutterSoundEnabled = uiState.shutterSoundEnabled,
             volumeKeyShutterEnabled = uiState.volumeKeyShutterEnabled,
-            selectedResolution = uiState.selectedPhotoResolution,
+            selectedPhotoResolution = uiState.selectedPhotoResolution,
+            selectedVideoResolution = uiState.selectedVideoResolution,
             rawToggleAvailable = uiState.isRawToggleAvailable,
             capabilities = uiState.proCapabilities,
             iconRotation = iconRotation,
@@ -359,7 +352,8 @@ fun CameraScreen(
             onToggleMirrorFront = viewModel::toggleMirrorFrontCamera,
             onToggleShutterSound = viewModel::toggleShutterSound,
             onToggleVolumeKeyShutter = viewModel::toggleVolumeKeyShutter,
-            onSelectResolution = viewModel::selectPhotoResolution,
+            onSelectPhotoResolution = viewModel::selectPhotoResolution,
+            onSelectVideoResolution = viewModel::selectVideoResolution,
             onOpenAbout = { viewModel.setAboutDialogVisible(true) },
             modifier = Modifier.align(Alignment.TopCenter)
         )
@@ -378,7 +372,6 @@ fun CameraScreen(
             histogramData?.let { HistogramOverlay(data = it) }
         }
 
-        // Recording timer badge ONLY while actively recording video
         AnimatedVisibility(
             visible = uiState.isRecording,
             enter = fadeIn(),
@@ -387,10 +380,12 @@ fun CameraScreen(
                 .align(Alignment.TopCenter)
                 .padding(top = 92.dp)
         ) {
-            RecordingTimerBadge(seconds = uiState.recordingSeconds)
+            RecordingTimerBadge(
+                seconds = uiState.recordingSeconds,
+                isPaused = uiState.isRecordingPaused
+            )
         }
 
-        // Burst count badge ONLY while holding shutter for burst shots
         AnimatedVisibility(
             visible = uiState.isBursting,
             enter = fadeIn(),
@@ -402,7 +397,6 @@ fun CameraScreen(
             BurstCounterBadge(count = uiState.burstCount)
         }
 
-        // Transient error / extension fallback pill (never shown on default Photo screen)
         val bannerMessage = uiState.statusMessage ?: uiState.cameraError ?: uiState.extensionFallbackMessage
         AnimatedVisibility(
             visible = bannerMessage != null && !uiState.isRecording && !uiState.isBursting,
@@ -431,7 +425,6 @@ fun CameraScreen(
             }
         }
 
-        // Bottom Stack: optional Filter Tray / Pro Controls + Mode Strip + Shutter Row
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -444,9 +437,28 @@ fun CameraScreen(
                 exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
                 FilterTray(
-                    activePreset = uiState.activePreset,
-                    onSelectPreset = viewModel::selectPreset,
+                    activeFilter = uiState.activeFilter,
+                    onSelectFilter = viewModel::selectFilter,
                     modifier = Modifier.padding(bottom = 12.dp)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = uiState.activeMode == CameraMode.VIDEO && !uiState.showFilterTray,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 }
+            ) {
+                VideoControlBar(
+                    profiles = uiState.proCapabilities.availableVideoProfiles,
+                    activeProfile = uiState.activeVideoProfile,
+                    selectedFps = uiState.selectedVideoFps,
+                    hasFlashUnit = uiState.proCapabilities.hasFlashUnit,
+                    torchEnabled = uiState.videoTorchEnabled,
+                    isRecording = uiState.isRecording,
+                    onSelectPreset = viewModel::selectVideoPreset,
+                    onSelectFps = viewModel::selectVideoFps,
+                    onToggleTorch = viewModel::toggleVideoTorch,
+                    modifier = Modifier.padding(bottom = 10.dp)
                 )
             }
 
@@ -478,6 +490,8 @@ fun CameraScreen(
                 isCapturing = uiState.isCapturing,
                 isBursting = uiState.isBursting,
                 isRecording = uiState.isRecording,
+                isRecordingPaused = uiState.isRecordingPaused,
+                isMicMuted = uiState.isMicMuted,
                 lastThumbnail = uiState.lastCaptureThumbnail,
                 lastCaptureIsVideo = uiState.lastCaptureIsVideo,
                 iconRotation = iconRotation,
@@ -486,6 +500,8 @@ fun CameraScreen(
                 onShutterClick = handleShutterAction,
                 onBurstStart = viewModel::startBurstShot,
                 onBurstStop = viewModel::stopBurstShot,
+                onPauseResumeClick = viewModel::togglePauseResumeRecording,
+                onToggleMicMute = viewModel::toggleMicMute,
                 onThumbnailClick = {
                     uiState.lastCaptureUri?.let { uri ->
                         openMediaInGallery(context, uri, uiState.lastCaptureIsVideo)

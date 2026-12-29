@@ -70,19 +70,29 @@ enum class ProControlTab(val label: String) {
 }
 
 /**
- * Lightweight, non-destructive color look presets shown from the top bar filter icon.
+ * 15 real-time GPU shader color grading & film looks (Photo JPEG, Video, and Pro preview).
+ * RAW/DNG captures intentionally remain untouched raw sensor data.
  */
-enum class ColorPreset(
+enum class FilmFilter(
+    val shaderIndex: Int,
     val label: String,
-    val tintColor: Color,
-    val tintAlpha: Float,
     val swatchColor: Color
 ) {
-    ORIGINAL("Original", Color.Transparent, 0f, Color(0xFFB5A698)),
-    LATTE("Latte", Color(0xFFD8B894), 0.14f, Color(0xFFD8B894)),
-    ESPRESSO("Espresso", Color(0xFF4A3224), 0.18f, Color(0xFF4A3224)),
-    CREAM("Cream", Color(0xFFF3E5D0), 0.14f, Color(0xFFEBD9BF)),
-    NOIR("Noir", Color(0xFF2B2826), 0.30f, Color(0xFF4A4542))
+    ORIGINAL(0, "Original", Color(0xFFB5A698)),
+    BW_MONO(1, "B&W", Color(0xFF8E8E8E)),
+    HIGH_CONTRAST_BW(2, "Hi-Con B&W", Color(0xFF2B2B2B)),
+    SEPIA(3, "Sepia", Color(0xFF9C7A54)),
+    VINTAGE_FILM(4, "Vintage Film", Color(0xFFB5926B)),
+    OLD_FILM(5, "Old Film", Color(0xFFCBB18B)),
+    GRAIN_FILM(6, "Grain Film", Color(0xFF9A8B7A)),
+    WARM_CINEMA(7, "Warm Cinema", Color(0xFFC48A5A)),
+    COOL_TEAL(8, "Cool Teal", Color(0xFF4F8287)),
+    VIVID(9, "Vivid", Color(0xFFD16D56)),
+    MATTE_FADE(10, "Matte Fade", Color(0xFFA89F95)),
+    RETRO_WARM(11, "Retro Warm", Color(0xFFCE9A64)),
+    EMERALD_MOODY(12, "Emerald Moody", Color(0xFF3E6354)),
+    OLD_FILM_BW(13, "Old Film B&W", Color(0xFF757068)),
+    VINTAGE_BW(14, "Vintage B&W", Color(0xFF5A554E))
 }
 
 /**
@@ -99,6 +109,26 @@ data class SensorSize(val width: Int, val height: Int) {
         val mp = pixelArea / 1_000_000.0
         return if (mp >= 1.0) String.format(java.util.Locale.US, "%.1fMP", mp)
         else formatLabel()
+    }
+
+    fun videoShortLabel(): String = when {
+        shortEdge >= 2160 || longEdge >= 3840 -> "4K"
+        shortEdge >= 1080 || longEdge >= 1920 -> "1080p"
+        shortEdge >= 720 || longEdge >= 1280 -> "720p"
+        shortEdge >= 480 || longEdge >= 640 -> "480p"
+        else -> "${shortEdge}p"
+    }
+}
+
+data class VideoProfileOption(
+    val size: SensorSize,
+    val supports30Fps: Boolean,
+    val supports60Fps: Boolean
+) {
+    fun supportsFps(fps: Int): Boolean = when (fps) {
+        60 -> supports60Fps
+        30 -> supports30Fps
+        else -> false
     }
 }
 
@@ -185,7 +215,6 @@ object KelvinToRggb {
         val gn = (g.coerceIn(1.0, 255.0)) / 255.0
         val bn = (b.coerceIn(1.0, 255.0)) / 255.0
 
-        // Neutralize the illuminant: divide by normalized RGB relative to green.
         val redGain = (gn / rn).toFloat().coerceIn(0.6f, 4.0f)
         val blueGain = (gn / bn).toFloat().coerceIn(0.6f, 4.0f)
         return Gains(red = redGain, greenEven = 1.0f, greenOdd = 1.0f, blue = blueGain)
@@ -234,6 +263,34 @@ object OrientationHelper {
     }
 }
 
+/**
+ * Evaluates video resolution & frame rate support accurately per lens.
+ */
+object VideoProfileHelper {
+    fun buildSupportedFps(
+        availableRanges: List<Pair<Int, Int>>,
+        minFrameDurationNs: Long
+    ): Pair<Boolean, Boolean> {
+        val rangeSupports30 = availableRanges.any { it.second >= 30 }
+        val rangeSupports60 = availableRanges.any { it.second >= 60 }
+        val durationSupports30 = minFrameDurationNs <= 0L || minFrameDurationNs <= 37_000_000L
+        val durationSupports60 = minFrameDurationNs <= 0L || minFrameDurationNs <= 18_500_000L
+        return (rangeSupports30 && durationSupports30) to (rangeSupports60 && durationSupports60)
+    }
+
+    fun pickBestDefaultVideoProfile(profiles: List<VideoProfileOption>): VideoProfileOption? {
+        // Prefer 1080p if available, otherwise highest supported resolution.
+        return profiles.firstOrNull { it.size.shortEdge == 1080 }
+            ?: profiles.lastOrNull()
+    }
+
+    fun supports1080p(profiles: List<VideoProfileOption>): Boolean =
+        profiles.any { it.size.shortEdge == 1080 || (it.size.longEdge == 1920 && it.size.shortEdge >= 1080) }
+
+    fun supports4K(profiles: List<VideoProfileOption>): Boolean =
+        profiles.any { it.size.shortEdge >= 2160 || it.size.longEdge >= 3840 }
+}
+
 class HistogramData(
     val luminance: FloatArray,
     val red: FloatArray,
@@ -257,7 +314,10 @@ data class ProCapabilities(
     val supportsRawJpegOutputFormat: Boolean = false,
     val maxRawResolution: SensorSize? = null,
     val maxJpegResolution: SensorSize? = null,
+    // Sorted SMALLEST -> HIGHEST
     val availablePhotoResolutions: List<SensorSize> = emptyList(),
+    // Sorted SMALLEST -> HIGHEST
+    val availableVideoProfiles: List<VideoProfileOption> = emptyList(),
     val isoMin: Int = 100,
     val isoMax: Int = 1600,
     val exposureTimeMinNs: Long = 1_000_000L,
@@ -295,8 +355,11 @@ object LensSwitchEvaluator {
             zoomRatio = 1f,
             focusPoint = null,
             flashSetting = FlashSetting.OFF,
+            videoTorchEnabled = false,
             captureFormat = CaptureFormat.JPEG,
             selectedPhotoResolution = null,
+            selectedVideoResolution = null,
+            selectedVideoFps = 30,
             proCapabilities = ProCapabilities(lensFacing = nextLensFacing),
             proSettings = ProSettings()
         )
@@ -309,6 +372,18 @@ object LensSwitchEvaluator {
         val selectedRes = current.selectedPhotoResolution
             ?.takeIf { it in probedCapabilities.availablePhotoResolutions }
             ?: probedCapabilities.maxJpegResolution
+
+        val chosenVideoProfile = probedCapabilities.availableVideoProfiles
+            .firstOrNull { it.size == current.selectedVideoResolution }
+            ?: VideoProfileHelper.pickBestDefaultVideoProfile(probedCapabilities.availableVideoProfiles)
+
+        val safeFps = if (chosenVideoProfile?.supportsFps(current.selectedVideoFps) == true) {
+            current.selectedVideoFps
+        } else if (chosenVideoProfile?.supports30Fps == true) {
+            30
+        } else {
+            30
+        }
 
         val rawAllowed = RawCapabilityGate.isRawToggleAllowed(
             hasRawCapability = probedCapabilities.hasRawCapability,
@@ -354,8 +429,11 @@ object LensSwitchEvaluator {
             proCapabilities = probedCapabilities,
             proSettings = clampedPro,
             selectedPhotoResolution = selectedRes,
+            selectedVideoResolution = chosenVideoProfile?.size,
+            selectedVideoFps = safeFps,
             captureFormat = safeFormat,
             flashSetting = if (probedCapabilities.hasFlashUnit) current.flashSetting else FlashSetting.OFF,
+            videoTorchEnabled = if (probedCapabilities.hasFlashUnit) current.videoTorchEnabled else false,
             activeProTab = if (current.activeProTab == ProControlTab.RAW && !rawAllowed) {
                 ProControlTab.ISO
             } else {
@@ -406,14 +484,19 @@ data class CameraUiState(
     val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
     val cameraFlipCount: Int = 0,
     val deviceOrientationDegrees: Int = 0,
-    val activePreset: ColorPreset = ColorPreset.ORIGINAL,
+    val activeFilter: FilmFilter = FilmFilter.ORIGINAL,
     val flashSetting: FlashSetting = FlashSetting.AUTO,
+    val videoTorchEnabled: Boolean = false,
     val captureFormat: CaptureFormat = CaptureFormat.JPEG,
     val selectedPhotoResolution: SensorSize? = null,
+    val selectedVideoResolution: SensorSize? = null,
+    val selectedVideoFps: Int = 30,
     val isCapturing: Boolean = false,
     val isBursting: Boolean = false,
     val burstCount: Int = 0,
     val isRecording: Boolean = false,
+    val isRecordingPaused: Boolean = false,
+    val isMicMuted: Boolean = false,
     val recordingSeconds: Long = 0L,
     val lastCaptureUri: Uri? = null,
     val lastCaptureIsVideo: Boolean = false,
@@ -445,4 +528,7 @@ data class CameraUiState(
             selectedResolution = selectedPhotoResolution,
             maxNativeResolution = proCapabilities.maxJpegResolution
         ) && (proCapabilities.supportsRawOutputFormat || proCapabilities.supportsRawJpegOutputFormat)
+
+    val activeVideoProfile: VideoProfileOption?
+        get() = proCapabilities.availableVideoProfiles.firstOrNull { it.size == selectedVideoResolution }
 }

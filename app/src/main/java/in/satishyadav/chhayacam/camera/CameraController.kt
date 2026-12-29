@@ -9,17 +9,22 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.MediaActionSound
+import android.media.MediaRecorder
 import android.net.Uri
 import android.provider.MediaStore
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -27,6 +32,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.extensions.ExtensionMode
@@ -63,9 +69,7 @@ data class BoundCameraInfo(
 )
 
 /**
- * Core CameraX 1.6.2 + Camera2 Interop engine.
- * Engineered for maximum optical fidelity on older flagship lenses (Android 10+ Zeiss/Sony)
- * while gracefully gating unsupported controls so older HALs never crash.
+ * Core CameraX 1.6.2 + Camera2 Interop + real-time GPU ColorGradingCameraEffect engine.
  */
 class CameraController(
     private val context: Context,
@@ -73,6 +77,7 @@ class CameraController(
 ) {
     private val mainExecutor: Executor = ContextCompat.getMainExecutor(context)
     private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val colorProcessor = ColorGradingSurfaceProcessor()
 
     private val _surfaceRequest = MutableStateFlow<SurfaceRequest?>(null)
     val surfaceRequest: StateFlow<SurfaceRequest?> = _surfaceRequest.asStateFlow()
@@ -107,6 +112,10 @@ class CameraController(
         }
     }
 
+    fun setActiveFilter(filter: FilmFilter) {
+        colorProcessor.activeFilterIndex = filter.shaderIndex
+    }
+
     fun setAnalysisFlags(histogramEnabled: Boolean, focusPeakingEnabled: Boolean) {
         histogramEnabledFlag = histogramEnabled
         focusPeakingEnabledFlag = focusPeakingEnabled
@@ -114,10 +123,6 @@ class CameraController(
         if (!focusPeakingEnabled) _focusPeakingBitmap.value = null
     }
 
-    /**
-     * Dynamically updates capture output rotation from OrientationEventListener so every
-     * portrait and landscape photo/video saves right-side up.
-     */
     fun updateDeviceOrientation(snappedDegrees: Int) {
         val rotation = when (((snappedDegrees % 360) + 360) % 360) {
             90 -> Surface.ROTATION_270
@@ -130,20 +135,26 @@ class CameraController(
         videoCapture?.targetRotation = rotation
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bind(
         lifecycleOwner: LifecycleOwner,
         mode: CameraMode,
         lensFacing: Int,
         requestedFormat: CaptureFormat,
         selectedResolution: SensorSize?,
+        selectedVideoResolution: SensorSize?,
+        selectedVideoFps: Int,
         flashSetting: FlashSetting,
+        videoTorchEnabled: Boolean,
+        activeFilter: FilmFilter,
         enableAnalysis: Boolean
     ): BoundCameraInfo {
+        colorProcessor.activeFilterIndex = activeFilter.shaderIndex
+
         val provider = cameraProvider ?: ProcessCameraProvider.getInstance(context)
             .await(mainExecutor)
             .also { cameraProvider = it }
 
-        // Always unbind previous lens/mode use cases before rebinding to prevent stale sessions.
         provider.unbindAll()
 
         val extManager = extensionsManager ?: try {
@@ -184,7 +195,6 @@ class CameraController(
             else -> baseSelector
         }
 
-        // Probe base Camera2 output formats safely before building ImageCapture.
         val probeCameraInfo = try {
             provider.getCameraInfo(resolvedSelector)
         } catch (_: Exception) {
@@ -218,20 +228,36 @@ class CameraController(
             ImageCapture.OUTPUT_FORMAT_JPEG
         }
 
-        // Activity is portrait-locked, so Preview keeps display rotation (ROTATION_0) while
-        // ImageCapture and VideoCapture track physical device rotation dynamically.
-        val preview = Preview.Builder()
+        // Activity is portrait-locked; Preview stays ROTATION_0 while captures follow OrientationEventListener.
+        val previewBuilder = Preview.Builder()
             .setTargetRotation(Surface.ROTATION_0)
-            .build()
-            .apply {
-                setSurfaceProvider(mainExecutor) { request ->
-                    _surfaceRequest.value = request
-                }
+
+        if (mode == CameraMode.VIDEO && (selectedVideoFps == 30 || selectedVideoFps == 60)) {
+            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                Range(selectedVideoFps, selectedVideoFps)
+            )
+        }
+
+        val preview = previewBuilder.build().apply {
+            setSurfaceProvider(mainExecutor) { request ->
+                _surfaceRequest.value = request
             }
+        }
+
+        val shouldApplyGpuFilter = activeFilter != FilmFilter.ORIGINAL
 
         val boundCamera: Camera = if (mode == CameraMode.VIDEO) {
+            val preferredQuality = mapSizeToQuality(selectedVideoResolution)
+            val orderedQualities = listOf(
+                preferredQuality,
+                Quality.UHD,
+                Quality.FHD,
+                Quality.HD,
+                Quality.SD
+            ).distinct()
             val qualitySelector = QualitySelector.fromOrderedList(
-                listOf(Quality.FHD, Quality.HD, Quality.SD),
+                orderedQualities,
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
             )
             val recorder = Recorder.Builder()
@@ -244,7 +270,29 @@ class CameraController(
             imageAnalysis = null
             videoCapture = vc
             activeOutputFormat = ImageCapture.OUTPUT_FORMAT_JPEG
-            provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, vc)
+
+            val groupWithEffect = UseCaseGroup.Builder()
+                .addUseCase(preview)
+                .addUseCase(vc)
+                .apply {
+                    if (shouldApplyGpuFilter) {
+                        addEffect(
+                            ColorGradingCameraEffect(
+                                targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+                                processor = colorProcessor,
+                                onError = {}
+                            )
+                        )
+                    }
+                }
+                .build()
+
+            try {
+                provider.bindToLifecycle(lifecycleOwner, resolvedSelector, groupWithEffect)
+            } catch (_: Exception) {
+                provider.unbindAll()
+                provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, vc)
+            }
         } else {
             val capture = buildImageCapture(
                 outputFormat = desiredOutputFormat,
@@ -255,33 +303,69 @@ class CameraController(
             imageCapture = capture
             activeOutputFormat = desiredOutputFormat
 
+            // RAW/DNG MUST stay untouched raw sensor data — exclude IMAGE_CAPTURE from GPU effect when RAW is active.
+            val effectTargets = when {
+                !shouldApplyGpuFilter -> 0
+                desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW ||
+                    desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> CameraEffect.PREVIEW
+                else -> CameraEffect.PREVIEW or CameraEffect.IMAGE_CAPTURE
+            }
+
             val shouldBindAnalysis = enableAnalysis && mode == CameraMode.PRO
-            if (shouldBindAnalysis) {
-                val analysis = buildImageAnalysis()
-                imageAnalysis = analysis
-                try {
-                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, capture, analysis)
-                } catch (_: Exception) {
-                    // Older Android 10 LEGACY/LIMITED devices may reject 3 concurrent streams.
-                    imageAnalysis = null
-                    provider.unbindAll()
-                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, capture)
+            val analysis = if (shouldBindAnalysis) buildImageAnalysis() else null
+            imageAnalysis = analysis
+
+            val group = UseCaseGroup.Builder()
+                .addUseCase(preview)
+                .addUseCase(capture)
+                .apply {
+                    if (analysis != null) addUseCase(analysis)
+                    if (effectTargets != 0) {
+                        addEffect(
+                            ColorGradingCameraEffect(
+                                targets = effectTargets,
+                                processor = colorProcessor,
+                                onError = {}
+                            )
+                        )
+                    }
                 }
-            } else {
+                .build()
+
+            try {
+                provider.bindToLifecycle(lifecycleOwner, resolvedSelector, group)
+            } catch (_: Exception) {
+                // Safe fallback 1: drop ImageAnalysis if older Android 10 HAL rejects 3 streams
                 imageAnalysis = null
+                provider.unbindAll()
+                val fallbackGroup = UseCaseGroup.Builder()
+                    .addUseCase(preview)
+                    .addUseCase(capture)
+                    .apply {
+                        if (effectTargets != 0) {
+                            addEffect(
+                                ColorGradingCameraEffect(
+                                    targets = effectTargets,
+                                    processor = colorProcessor,
+                                    onError = {}
+                                )
+                            )
+                        }
+                    }
+                    .build()
                 try {
-                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, capture)
+                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, fallbackGroup)
                 } catch (_: Exception) {
-                    // Fallback cleanly to 100% JPEG if vendor rejected RAW combination.
-                    val fallbackCapture = buildImageCapture(
+                    // Safe fallback 2: standard JPEG without CameraEffect
+                    val safeCapture = buildImageCapture(
                         outputFormat = ImageCapture.OUTPUT_FORMAT_JPEG,
                         selectedResolution = selectedResolution,
                         flashSetting = flashSetting
                     )
-                    imageCapture = fallbackCapture
+                    imageCapture = safeCapture
                     activeOutputFormat = ImageCapture.OUTPUT_FORMAT_JPEG
                     provider.unbindAll()
-                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, fallbackCapture)
+                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, safeCapture)
                 }
             }
         }
@@ -290,7 +374,11 @@ class CameraController(
         val zoomState = boundCamera.cameraInfo.zoomState.value
         val capabilities = readProCapabilities(boundCamera, lensFacing, imageCaptureCaps)
 
-        applyFlashSetting(flashSetting)
+        if (mode == CameraMode.VIDEO) {
+            setVideoTorch(videoTorchEnabled)
+        } else {
+            applyFlashSetting(flashSetting)
+        }
 
         if (mode != CameraMode.PRO) {
             clearManualControls()
@@ -303,6 +391,16 @@ class CameraController(
             maxZoomRatio = zoomState?.maxZoomRatio ?: 1f,
             proCapabilities = capabilities
         )
+    }
+
+    private fun mapSizeToQuality(size: SensorSize?): Quality {
+        if (size == null) return Quality.FHD
+        return when {
+            size.shortEdge >= 2160 || size.longEdge >= 3840 -> Quality.UHD
+            size.shortEdge >= 1080 || size.longEdge >= 1920 -> Quality.FHD
+            size.shortEdge >= 720 || size.longEdge >= 1280 -> Quality.HD
+            else -> Quality.SD
+        }
     }
 
     private fun buildImageCapture(
@@ -398,6 +496,12 @@ class CameraController(
         }
     }
 
+    fun setVideoTorch(enabled: Boolean) {
+        val camera = activeCamera ?: return
+        if (!camera.cameraInfo.hasFlashUnit()) return
+        camera.cameraControl.enableTorch(enabled)
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     private fun readProCapabilities(
         camera: Camera,
@@ -442,13 +546,55 @@ class CameraController(
             rawOutputSizes = rawSizes
         )
 
+        // FULL Photo Resolution list sorted SMALLEST -> HIGHEST
         val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG)
             ?.map { SensorSize(it.width, it.height) }
-            ?.filter { it.shortEdge >= 480 }
             ?.distinctBy { "${it.longEdge}x${it.shortEdge}" }
-            ?.sortedByDescending { it.pixelArea }
+            ?.sortedBy { it.pixelArea }
             .orEmpty()
-        val maxJpeg = jpegSizes.firstOrNull()
+        val maxJpeg = jpegSizes.lastOrNull()
+
+        // FULL Video Resolution list sorted SMALLEST -> HIGHEST with dynamic per-size 30/60fps probing
+        val fpsRanges = info2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower to it.upper }
+            .orEmpty()
+
+        val videoCapQualities = try {
+            Recorder.getVideoCapabilities(camera.cameraInfo)
+                .getSupportedQualities(DynamicRange.SDR)
+                .toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+
+        val recorderSizes = streamMap?.getOutputSizes(MediaRecorder::class.java)
+            ?.distinctBy { "${maxOf(it.width, it.height)}x${minOf(it.width, it.height)}" }
+            ?.sortedBy { it.width.toLong() * it.height.toLong() }
+            .orEmpty()
+
+        val videoProfiles = if (recorderSizes.isNotEmpty()) {
+            recorderSizes.map { rawSize ->
+                val minDuration = try {
+                    streamMap?.getOutputMinFrameDuration(MediaRecorder::class.java, rawSize) ?: 0L
+                } catch (_: Exception) {
+                    0L
+                }
+                val (fps30, fps60) = VideoProfileHelper.buildSupportedFps(fpsRanges, minDuration)
+                VideoProfileOption(
+                    size = SensorSize(rawSize.width, rawSize.height),
+                    supports30Fps = fps30,
+                    supports60Fps = fps60
+                )
+            }
+        } else {
+            buildList {
+                val (fps30, fps60) = VideoProfileHelper.buildSupportedFps(fpsRanges, 0L)
+                if (Quality.SD in videoCapQualities) add(VideoProfileOption(SensorSize(720, 480), fps30, false))
+                if (Quality.HD in videoCapQualities) add(VideoProfileOption(SensorSize(1280, 720), fps30, fps60))
+                if (Quality.FHD in videoCapQualities) add(VideoProfileOption(SensorSize(1920, 1080), fps30, fps60))
+                if (Quality.UHD in videoCapQualities) add(VideoProfileOption(SensorSize(3840, 2160), fps30, fps60))
+            }
+        }
 
         val awbModes = info2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
             ?.toSet()
@@ -504,7 +650,8 @@ class CameraController(
             supportsRawJpegOutputFormat = supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG),
             maxRawResolution = rawGate.maxRawSize,
             maxJpegResolution = maxJpeg,
-            availablePhotoResolutions = jpegSizes.take(6),
+            availablePhotoResolutions = jpegSizes,
+            availableVideoProfiles = videoProfiles,
             isoMin = isoRange?.lower ?: 100,
             isoMax = isoRange?.upper ?: 1600,
             exposureTimeMinNs = expRange?.lower ?: 1_000_000L,
@@ -527,7 +674,6 @@ class CameraController(
 
         val builder = CaptureRequestOptions.Builder()
 
-        // 1) ISO & Shutter Speed / AE compensation + AE Lock
         if (settings.manualExposureEnabled && capabilities.supportsManualSensor) {
             val safeIso = settings.iso.coerceIn(capabilities.isoMin, capabilities.isoMax)
             val safeExp = settings.exposureTimeNs.coerceIn(
@@ -555,7 +701,6 @@ class CameraController(
             }
         }
 
-        // 2) Manual Focus Distance (macro to infinity)
         val focusDistance = settings.focusDistance
         if (focusDistance != null && capabilities.minFocusDistance > 0f) {
             builder.setCaptureRequestOption(
@@ -573,7 +718,6 @@ class CameraController(
             )
         }
 
-        // 3) White Balance (Kelvin RGGB gains when supported, else hardware AWB preset)
         if (settings.manualWbKelvinEnabled && capabilities.supportsManualAwbKelvin) {
             val g = KelvinToRggb.calculate(settings.wbKelvin)
             builder.setCaptureRequestOption(
@@ -602,12 +746,10 @@ class CameraController(
             }
         }
 
-        // 4) Edge Sharpening Mode (OFF preserves organic Zeiss/Sony optical micro-contrast)
         settings.edgeMode?.takeIf { it in capabilities.availableEdgeModes }?.let { edge ->
             builder.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edge.camera2Value)
         }
 
-        // 5) Noise Reduction Mode (OFF/MINIMAL preserves natural sensor texture)
         settings.noiseReductionMode
             ?.takeIf { it in capabilities.availableNoiseReductionModes }
             ?.let { nr ->
@@ -617,7 +759,6 @@ class CameraController(
         try {
             camera2Control.setCaptureRequestOptions(builder.build())
         } catch (_: Exception) {
-            // Never crash on partial vendor HAL implementations.
         }
     }
 
@@ -630,7 +771,6 @@ class CameraController(
                 camera.cameraControl.setExposureCompensationIndex(0)
             }
         } catch (_: Exception) {
-            // Safe no-op if camera is already unbound.
         }
     }
 
@@ -745,8 +885,11 @@ class CameraController(
     @SuppressLint("MissingPermission")
     fun startVideoRecording(
         withAudio: Boolean,
+        initialMuted: Boolean,
         playSound: Boolean,
         onStarted: () -> Unit,
+        onPaused: () -> Unit,
+        onResumed: () -> Unit,
         onFinalized: (Uri?, String?) -> Unit
     ) {
         val vc = videoCapture ?: run {
@@ -771,12 +914,14 @@ class CameraController(
         val pending = vc.output
             .prepareRecording(context, outputOptions)
             .apply {
-                if (withAudio) withAudioEnabled()
+                if (withAudio) withAudioEnabled(initialMuted)
             }
 
         activeRecording = pending.start(mainExecutor) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> onStarted()
+                is VideoRecordEvent.Pause -> onPaused()
+                is VideoRecordEvent.Resume -> onResumed()
                 is VideoRecordEvent.Finalize -> {
                     activeRecording = null
                     if (playSound) {
@@ -795,6 +940,27 @@ class CameraController(
         }
     }
 
+    fun pauseVideoRecording() {
+        try {
+            activeRecording?.pause()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun resumeVideoRecording() {
+        try {
+            activeRecording?.resume()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setRecordingMuted(muted: Boolean) {
+        try {
+            activeRecording?.mute(muted)
+        } catch (_: Exception) {
+        }
+    }
+
     fun stopVideoRecording() {
         activeRecording?.stop()
         activeRecording = null
@@ -802,6 +968,7 @@ class CameraController(
 
     fun release() {
         stopVideoRecording()
+        colorProcessor.release()
         try {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {

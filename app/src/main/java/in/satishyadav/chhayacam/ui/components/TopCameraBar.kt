@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -58,7 +59,8 @@ fun TopCameraBar(
     mirrorFrontCamera: Boolean,
     shutterSoundEnabled: Boolean,
     volumeKeyShutterEnabled: Boolean,
-    selectedResolution: SensorSize?,
+    selectedPhotoResolution: SensorSize?,
+    selectedVideoResolution: SensorSize?,
     rawToggleAvailable: Boolean,
     capabilities: ProCapabilities,
     iconRotation: Float,
@@ -69,7 +71,8 @@ fun TopCameraBar(
     onToggleMirrorFront: () -> Unit,
     onToggleShutterSound: () -> Unit,
     onToggleVolumeKeyShutter: () -> Unit,
-    onSelectResolution: (SensorSize) -> Unit,
+    onSelectPhotoResolution: (SensorSize) -> Unit,
+    onSelectVideoResolution: (SensorSize) -> Unit,
     onOpenAbout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -103,7 +106,7 @@ fun TopCameraBar(
                 )
             }
 
-            // Color Grading / Filters button
+            // Color Grading / Film Filters button
             Box(
                 modifier = Modifier
                     .size(38.dp)
@@ -113,7 +116,7 @@ fun TopCameraBar(
                     )
                     .border(1.dp, overlay.controlBorder, CircleShape)
                     .clickable(role = Role.Button, onClick = onToggleFilters)
-                    .semantics { contentDescription = "Color filters" },
+                    .semantics { contentDescription = "Color grading and film filters" },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -126,7 +129,7 @@ fun TopCameraBar(
                 )
             }
 
-            // Three-dot Settings menu (no multi-theme picker)
+            // Three-dot Settings menu with full Photo & Video resolution pickers (smallest -> highest)
             Box {
                 Box(
                     modifier = Modifier
@@ -154,7 +157,8 @@ fun TopCameraBar(
                     expanded = settingsExpanded,
                     onDismissRequest = { onSettingsExpandedChange(false) },
                     containerColor = overlay.sheetSurface,
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.heightIn(max = 420.dp)
                 ) {
                     SettingsSwitchRow(
                         label = "Volume key shutter",
@@ -174,50 +178,45 @@ fun TopCameraBar(
 
                     if (capabilities.availablePhotoResolutions.isNotEmpty()) {
                         HorizontalDivider(color = overlay.controlBorder)
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "Photo resolution",
-                                    color = overlay.onSurfaceMuted,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            },
-                            onClick = {},
-                            enabled = false
-                        )
+                        SettingsHeaderRow("Photo resolution (smallest → highest)")
                         capabilities.availablePhotoResolutions.forEach { size ->
-                            val isSelected = size == selectedResolution
+                            val isSelected = size == selectedPhotoResolution
                             val isMax = size == capabilities.maxJpegResolution
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = buildString {
-                                                append(size.megaPixelsLabel())
-                                                append(" (${size.formatLabel()})")
-                                                if (isMax) append(" · Max")
-                                            },
-                                            color = overlay.onSurface,
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                        if (isSelected) {
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                tint = overlay.onSurface,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
+                            SettingsChoiceRow(
+                                label = buildString {
+                                    append(size.megaPixelsLabel())
+                                    append(" · ${size.formatLabel()}")
+                                    if (isMax) append(" (Max)")
                                 },
+                                selected = isSelected,
                                 onClick = {
-                                    onSelectResolution(size)
+                                    onSelectPhotoResolution(size)
+                                    onSettingsExpandedChange(false)
+                                }
+                            )
+                        }
+                    }
+
+                    if (capabilities.availableVideoProfiles.isNotEmpty()) {
+                        HorizontalDivider(color = overlay.controlBorder)
+                        SettingsHeaderRow("Video resolution (smallest → highest)")
+                        capabilities.availableVideoProfiles.forEach { profile ->
+                            val isSelected = profile.size == selectedVideoResolution
+                            val fpsLabel = buildString {
+                                if (profile.supports30Fps) append("30")
+                                if (profile.supports30Fps && profile.supports60Fps) append("/")
+                                if (profile.supports60Fps) append("60")
+                                if (isNotEmpty()) append("fps")
+                            }
+                            SettingsChoiceRow(
+                                label = buildString {
+                                    append(profile.size.videoShortLabel())
+                                    append(" · ${profile.size.formatLabel()}")
+                                    if (fpsLabel.isNotEmpty()) append(" ($fpsLabel)")
+                                },
+                                selected = isSelected,
+                                onClick = {
+                                    onSelectVideoResolution(profile.size)
                                     onSettingsExpandedChange(false)
                                 }
                             )
@@ -277,6 +276,57 @@ fun TopCameraBar(
             }
         }
     }
+}
+
+@Composable
+private fun SettingsHeaderRow(title: String) {
+    val overlay = ChhayaTheme.overlay
+    DropdownMenuItem(
+        text = {
+            Text(
+                text = title,
+                color = overlay.onSurfaceMuted,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        onClick = {},
+        enabled = false
+    )
+}
+
+@Composable
+private fun SettingsChoiceRow(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val overlay = ChhayaTheme.overlay
+    DropdownMenuItem(
+        text = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = label,
+                    color = overlay.onSurface,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (selected) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = overlay.onSurface,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        },
+        onClick = onClick
+    )
 }
 
 @Composable

@@ -29,6 +29,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
@@ -62,6 +65,8 @@ fun BottomCameraBar(
     isCapturing: Boolean,
     isBursting: Boolean,
     isRecording: Boolean,
+    isRecordingPaused: Boolean,
+    isMicMuted: Boolean,
     lastThumbnail: Bitmap?,
     lastCaptureIsVideo: Boolean,
     iconRotation: Float,
@@ -70,6 +75,8 @@ fun BottomCameraBar(
     onShutterClick: () -> Unit,
     onBurstStart: () -> Unit,
     onBurstStop: () -> Unit,
+    onPauseResumeClick: () -> Unit,
+    onToggleMicMute: () -> Unit,
     onThumbnailClick: () -> Unit,
     onFlipCamera: () -> Unit,
     modifier: Modifier = Modifier
@@ -95,13 +102,23 @@ fun BottomCameraBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left: Circular last-capture Thumbnail preview
-            ThumbnailButton(
-                thumbnail = lastThumbnail,
-                isVideo = lastCaptureIsVideo,
-                iconRotation = iconRotation,
-                onClick = onThumbnailClick
-            )
+            // Left: Thumbnail when idle, Pause/Resume while actively recording video
+            if (isRecording) {
+                RecordingActionButton(
+                    icon = if (isRecordingPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                    contentDescription = if (isRecordingPaused) "Resume recording" else "Pause recording",
+                    active = isRecordingPaused,
+                    iconRotation = iconRotation,
+                    onClick = onPauseResumeClick
+                )
+            } else {
+                ThumbnailButton(
+                    thumbnail = lastThumbnail,
+                    isVideo = lastCaptureIsVideo,
+                    iconRotation = iconRotation,
+                    onClick = onThumbnailClick
+                )
+            }
 
             // Center: Circular Shutter button (long-press triggers continuous Burst Shot)
             ShutterButton(
@@ -114,12 +131,22 @@ fun BottomCameraBar(
                 onBurstStop = onBurstStop
             )
 
-            // Right: Camera Flip icon
-            FlipCameraButton(
-                iconRotation = iconRotation,
-                cameraFlipCount = cameraFlipCount,
-                onClick = onFlipCamera
-            )
+            // Right: Camera Flip when idle, dynamic Mic Mute while actively recording video
+            if (isRecording) {
+                RecordingActionButton(
+                    icon = if (isMicMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = if (isMicMuted) "Unmute microphone" else "Mute microphone",
+                    active = isMicMuted,
+                    iconRotation = iconRotation,
+                    onClick = onToggleMicMute
+                )
+            } else {
+                FlipCameraButton(
+                    iconRotation = iconRotation,
+                    cameraFlipCount = cameraFlipCount,
+                    onClick = onFlipCamera
+                )
+            }
         }
     }
 }
@@ -315,6 +342,36 @@ private fun ShutterButton(
                     color = overlay.controlBorder,
                     shape = RoundedCornerShape(innerRadius)
                 )
+        )
+    }
+}
+
+@Composable
+private fun RecordingActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    active: Boolean,
+    iconRotation: Float,
+    onClick: () -> Unit
+) {
+    val overlay = ChhayaTheme.overlay
+    Box(
+        modifier = Modifier
+            .size(52.dp)
+            .clip(CircleShape)
+            .background(if (active) overlay.activeChipBackground else overlay.controlSurface)
+            .border(1.dp, overlay.controlBorder, CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = contentDescription },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (active) overlay.activeChipContent else overlay.onSurface,
+            modifier = Modifier
+                .size(24.dp)
+                .graphicsLayer { rotationZ = iconRotation }
         )
     }
 }

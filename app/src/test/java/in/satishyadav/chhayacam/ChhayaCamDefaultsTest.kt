@@ -4,6 +4,7 @@ import androidx.camera.core.CameraSelector
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CaptureFormat
+import `in`.satishyadav.chhayacam.camera.FilmFilter
 import `in`.satishyadav.chhayacam.camera.FlashSetting
 import `in`.satishyadav.chhayacam.camera.KelvinToRggb
 import `in`.satishyadav.chhayacam.camera.LensSwitchEvaluator
@@ -13,10 +14,11 @@ import `in`.satishyadav.chhayacam.camera.ProControlTab
 import `in`.satishyadav.chhayacam.camera.ProSettings
 import `in`.satishyadav.chhayacam.camera.RawCapabilityGate
 import `in`.satishyadav.chhayacam.camera.SensorSize
+import `in`.satishyadav.chhayacam.camera.VideoProfileHelper
+import `in`.satishyadav.chhayacam.camera.VideoProfileOption
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,6 +39,37 @@ class ChhayaCamDefaultsTest {
     }
 
     @Test
+    fun filmFilterCatalogHasAll15UniqueShaderLooks() {
+        val filters = FilmFilter.entries
+        assertEquals(15, filters.size)
+        assertEquals((0..14).toList(), filters.map { it.shaderIndex })
+        assertEquals(FilmFilter.ORIGINAL, filters.first())
+        assertEquals("Old Film B&W", filters[13].label)
+        assertEquals("Vintage B&W", filters[14].label)
+    }
+
+    @Test
+    fun videoProfileHelperGates30And60FpsAccurately() {
+        val rangesWith60 = listOf(15 to 30, 30 to 30, 60 to 60)
+        // 1080p with 16.6ms min frame duration supports both 30 and 60fps
+        val fhdFps = VideoProfileHelper.buildSupportedFps(rangesWith60, 16_666_667L)
+        assertEquals(true to true, fhdFps)
+
+        // 4K with 33.3ms min frame duration supports 30fps ONLY (60fps blocked)
+        val uhdFps = VideoProfileHelper.buildSupportedFps(rangesWith60, 33_333_333L)
+        assertEquals(true to false, uhdFps)
+
+        val profiles = listOf(
+            VideoProfileOption(SensorSize(1280, 720), supports30Fps = true, supports60Fps = true),
+            VideoProfileOption(SensorSize(1920, 1080), supports30Fps = true, supports60Fps = true),
+            VideoProfileOption(SensorSize(3840, 2160), supports30Fps = true, supports60Fps = false)
+        )
+        assertTrue(VideoProfileHelper.supports1080p(profiles))
+        assertTrue(VideoProfileHelper.supports4K(profiles))
+        assertEquals(SensorSize(1920, 1080), VideoProfileHelper.pickBestDefaultVideoProfile(profiles)?.size)
+    }
+
+    @Test
     fun volumeShutterDefaultsOnAndFlashCyclesProperly() {
         assertTrue(CameraUiState().volumeKeyShutterEnabled)
         assertEquals(FlashSetting.ON, FlashSetting.AUTO.next())
@@ -51,45 +84,10 @@ class ChhayaCamDefaultsTest {
         val lowerRes = SensorSize(1920, 1080)
         val res720p = SensorSize(1280, 720)
 
-        // Valid: RAW supported + max native selected + > 720p
-        assertTrue(
-            RawCapabilityGate.isRawToggleAllowed(
-                hasRawCapability = true,
-                supportsRawAbove720p = true,
-                selectedResolution = maxNative,
-                maxNativeResolution = maxNative
-            )
-        )
-
-        // Rejected: lower resolution selected even though > 720p
-        assertFalse(
-            RawCapabilityGate.isRawToggleAllowed(
-                hasRawCapability = true,
-                supportsRawAbove720p = true,
-                selectedResolution = lowerRes,
-                maxNativeResolution = maxNative
-            )
-        )
-
-        // Rejected: max native is exactly 720p (height == 720, not strictly > 720)
-        assertFalse(
-            RawCapabilityGate.isRawToggleAllowed(
-                hasRawCapability = true,
-                supportsRawAbove720p = true,
-                selectedResolution = res720p,
-                maxNativeResolution = res720p
-            )
-        )
-
-        // Rejected: sensor lacks RAW capability
-        assertFalse(
-            RawCapabilityGate.isRawToggleAllowed(
-                hasRawCapability = false,
-                supportsRawAbove720p = false,
-                selectedResolution = maxNative,
-                maxNativeResolution = maxNative
-            )
-        )
+        assertTrue(RawCapabilityGate.isRawToggleAllowed(true, true, maxNative, maxNative))
+        assertFalse(RawCapabilityGate.isRawToggleAllowed(true, true, lowerRes, maxNative))
+        assertFalse(RawCapabilityGate.isRawToggleAllowed(true, true, res720p, res720p))
+        assertFalse(RawCapabilityGate.isRawToggleAllowed(false, false, maxNative, maxNative))
     }
 
     @Test
@@ -105,7 +103,7 @@ class ChhayaCamDefaultsTest {
             supportsRawJpegOutputFormat = true,
             maxRawResolution = maxNative,
             maxJpegResolution = maxNative,
-            availablePhotoResolutions = listOf(maxNative, lowerRes)
+            availablePhotoResolutions = listOf(lowerRes, maxNative)
         )
         val initial = CameraUiState(
             activeMode = CameraMode.PRO,
@@ -121,7 +119,6 @@ class ChhayaCamDefaultsTest {
         assertEquals(CaptureFormat.JPEG, lowered.captureFormat)
         assertEquals(ProControlTab.ISO, lowered.activeProTab)
 
-        // Raising back to max native re-enables RAW toggle cleanly
         val restored = LensSwitchEvaluator.onPhotoResolutionSelected(lowered, maxNative)
         assertTrue(restored.isRawToggleAvailable)
     }
@@ -129,10 +126,7 @@ class ChhayaCamDefaultsTest {
     @Test
     fun lensSwitchingResetsAndReEvaluatesRawAbove720pGateAccurately() {
         val backMax = SensorSize(4032, 3024)
-        val backRaw = RawCapabilityGate.evaluate(
-            hasRawCapability = true,
-            rawOutputSizes = listOf(backMax)
-        )
+        val backRaw = RawCapabilityGate.evaluate(true, listOf(backMax))
         val backCaps = ProCapabilities(
             lensFacing = CameraSelector.LENS_FACING_BACK,
             hardwareLevelLabel = "FULL",
@@ -153,6 +147,7 @@ class ChhayaCamDefaultsTest {
             lensFacing = CameraSelector.LENS_FACING_BACK,
             zoomRatio = 2.5f,
             flashSetting = FlashSetting.TORCH,
+            videoTorchEnabled = true,
             captureFormat = CaptureFormat.RAW_JPEG,
             selectedPhotoResolution = backMax,
             extensionActiveLabel = "Bokeh",
@@ -167,13 +162,11 @@ class ChhayaCamDefaultsTest {
         assertEquals(CameraSelector.LENS_FACING_FRONT, switchingToFront.lensFacing)
         assertEquals(CaptureFormat.JPEG, switchingToFront.captureFormat)
         assertEquals(FlashSetting.OFF, switchingToFront.flashSetting)
+        assertFalse(switchingToFront.videoTorchEnabled)
         assertFalse(switchingToFront.proCapabilities.supportsRawAbove720p)
         assertFalse(switchingToFront.proSettings.manualExposureEnabled)
 
-        val frontRaw = RawCapabilityGate.evaluate(
-            hasRawCapability = true,
-            rawOutputSizes = listOf(SensorSize(1280, 720))
-        )
+        val frontRaw = RawCapabilityGate.evaluate(true, listOf(SensorSize(1280, 720)))
         val frontCaps = ProCapabilities(
             lensFacing = CameraSelector.LENS_FACING_FRONT,
             hardwareLevelLabel = "LIMITED",
@@ -204,9 +197,7 @@ class ChhayaCamDefaultsTest {
     fun kelvinToRggbAppliesInverseCompensation() {
         val tungsten = KelvinToRggb.calculate(3200)
         val shade = KelvinToRggb.calculate(7500)
-        // Warm tungsten light needs higher blue gain than red gain to neutralize
         assertTrue(tungsten.blue > tungsten.red)
-        // Cool shade light needs higher red gain than blue gain to neutralize
         assertTrue(shade.red > shade.blue)
     }
 

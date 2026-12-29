@@ -63,7 +63,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     lensFacing = snapshot.lensFacing,
                     requestedFormat = snapshot.captureFormat,
                     selectedResolution = snapshot.selectedPhotoResolution,
+                    selectedVideoResolution = snapshot.selectedVideoResolution,
+                    selectedVideoFps = snapshot.selectedVideoFps,
                     flashSetting = snapshot.flashSetting,
+                    videoTorchEnabled = snapshot.videoTorchEnabled,
+                    activeFilter = snapshot.activeFilter,
                     enableAnalysis = analysisNeeded
                 )
                 _uiState.update { current ->
@@ -101,6 +105,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = _uiState.value.flashSetting.next()
         _uiState.update { it.copy(flashSetting = next) }
         cameraController.applyFlashSetting(next)
+    }
+
+    fun toggleVideoTorch() {
+        if (!_uiState.value.proCapabilities.hasFlashUnit) return
+        val next = !_uiState.value.videoTorchEnabled
+        _uiState.update { it.copy(videoTorchEnabled = next) }
+        cameraController.setVideoTorch(next)
     }
 
     fun selectMode(mode: CameraMode) {
@@ -147,6 +158,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun selectVideoResolution(size: SensorSize) {
+        val profile = _uiState.value.proCapabilities.availableVideoProfiles
+            .firstOrNull { it.size == size } ?: return
+        if (_uiState.value.isRecording) {
+            stopRecording()
+        }
+        _uiState.update { current ->
+            val safeFps = if (profile.supportsFps(current.selectedVideoFps)) {
+                current.selectedVideoFps
+            } else {
+                30
+            }
+            current.copy(
+                selectedVideoResolution = size,
+                selectedVideoFps = safeFps
+            )
+        }
+    }
+
+    fun selectVideoPreset(shortEdge: Int) {
+        val matching = _uiState.value.proCapabilities.availableVideoProfiles
+            .firstOrNull {
+                if (shortEdge >= 2160) it.size.shortEdge >= 2160 || it.size.longEdge >= 3840
+                else it.size.shortEdge == 1080
+            } ?: return
+        selectVideoResolution(matching.size)
+    }
+
+    fun selectVideoFps(fps: Int) {
+        val activeProfile = _uiState.value.activeVideoProfile ?: return
+        if (!activeProfile.supportsFps(fps)) return
+        if (_uiState.value.isRecording) {
+            stopRecording()
+        }
+        _uiState.update { it.copy(selectedVideoFps = fps) }
+    }
+
     fun selectCaptureFormat(format: CaptureFormat) {
         val state = _uiState.value
         if (format != CaptureFormat.JPEG && !state.isRawToggleAvailable) return
@@ -182,8 +230,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showFilterTray = false) }
     }
 
-    fun selectPreset(preset: ColorPreset) {
-        _uiState.update { it.copy(activePreset = preset) }
+    fun selectFilter(filter: FilmFilter) {
+        // Immediate GPU uniform switch when shader effect is already bound.
+        cameraController.setActiveFilter(filter)
+        _uiState.update { it.copy(activeFilter = filter) }
     }
 
     fun setSettingsMenuExpanded(expanded: Boolean) {
@@ -284,10 +334,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    /**
-     * Continuous Burst Shot triggered by long-pressing the Shutter button.
-     * Fires sequentially until released so older Android 10 ISPs stay responsive and crash-free.
-     */
     fun startBurstShot() {
         val state = _uiState.value
         if (state.activeMode == CameraMode.VIDEO || state.isBursting) return
@@ -335,14 +381,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         cameraController.startVideoRecording(
             withAudio = withAudio,
+            initialMuted = state.isMicMuted,
             playSound = state.shutterSoundEnabled,
             onStarted = {
-                _uiState.update { it.copy(isRecording = true, recordingSeconds = 0L) }
+                _uiState.update {
+                    it.copy(
+                        isRecording = true,
+                        isRecordingPaused = false,
+                        recordingSeconds = 0L
+                    )
+                }
                 startTimer()
+            },
+            onPaused = {
+                _uiState.update { it.copy(isRecordingPaused = true) }
+            },
+            onResumed = {
+                _uiState.update { it.copy(isRecordingPaused = false) }
             },
             onFinalized = { uri, error ->
                 stopTimer()
-                _uiState.update { it.copy(isRecording = false, recordingSeconds = 0L) }
+                _uiState.update {
+                    it.copy(
+                        isRecording = false,
+                        isRecordingPaused = false,
+                        recordingSeconds = 0L
+                    )
+                }
                 if (uri != null) {
                     onMediaCaptured(uri, isVideo = true)
                 } else if (error != null) {
@@ -350,6 +415,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         )
+    }
+
+    fun togglePauseResumeRecording() {
+        val state = _uiState.value
+        if (!state.isRecording) return
+        if (state.isRecordingPaused) {
+            cameraController.resumeVideoRecording()
+        } else {
+            cameraController.pauseVideoRecording()
+        }
+    }
+
+    fun toggleMicMute() {
+        val next = !_uiState.value.isMicMuted
+        _uiState.update { it.copy(isMicMuted = next) }
+        if (_uiState.value.isRecording) {
+            cameraController.setRecordingMuted(next)
+        }
     }
 
     fun stopRecording() {
@@ -389,7 +472,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         timerJob = viewModelScope.launch {
             while (true) {
                 delay(1000L)
-                _uiState.update { it.copy(recordingSeconds = it.recordingSeconds + 1L) }
+                if (!_uiState.value.isRecordingPaused) {
+                    _uiState.update { it.copy(recordingSeconds = it.recordingSeconds + 1L) }
+                }
             }
         }
     }
