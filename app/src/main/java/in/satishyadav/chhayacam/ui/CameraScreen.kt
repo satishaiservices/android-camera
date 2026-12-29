@@ -164,7 +164,7 @@ fun CameraScreen(
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
         if (sensor != null) {
-            sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+            sensorManager?.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
         }
         onDispose { sensorManager?.unregisterListener(listener) }
     }
