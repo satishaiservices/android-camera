@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="coffee_day_surface">#F5EFE6</color>
+    <color name="coffee_day_accent">#E6D5C3</color>
+    <color name="coffee_day_text">#3E2723</color>
+    <color name="coffee_night_surface">#1C1613</color>
+    <color name="coffee_night_accent">#2E241E</color>
+    <color name="coffee_night_text">#EFE5DC</color>
+</resources>

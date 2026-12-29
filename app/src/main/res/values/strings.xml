@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ChhayaCam</string>
+    <string name="about_title">ChhayaCam</string>
+    <string name="about_tagline">Calm, offline-first manual camera for Android.</string>
+    <string name="about_privacy">Zero ads, zero analytics, zero telemetry. No internet permission is ever requested.</string>
+    <string name="permission_title">Camera access needed</string>
+    <string name="permission_body">ChhayaCam runs 100% offline. Photos and videos stay on your device in DCIM/ChhayaCam and Movies/ChhayaCam.</string>
+    <string name="permission_button">Allow camera</string>
+    <string name="permission_settings_button">Open app settings</string>
+</resources>

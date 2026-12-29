@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist Coffee aperture lens mark -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,30a24,24 0 1,0 0,48a24,24 0 1,0 0,-48z"
+        android:strokeWidth="4"
+        android:strokeColor="#E6D5C3" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,40a14,14 0 1,0 0,28a14,14 0 1,0 0,-28z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#F5EFE6" />
+    <path
+        android:fillColor="#EFE5DC"
+        android:pathData="M54,49a5,5 0 1,0 0,10a5,5 0 1,0 0,-10z" />
+    <path
+        android:fillColor="#E6D5C3"
+        android:pathData="M66,37a2.5,2.5 0 1,0 0,5a2.5,2.5 0 1,0 0,-5z" />
+</vector>
