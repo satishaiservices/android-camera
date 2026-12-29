@@ -15,7 +15,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.FlashAuto
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.Highlight
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
@@ -38,24 +43,33 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import `in`.satishyadav.chhayacam.camera.FlashSetting
 import `in`.satishyadav.chhayacam.camera.ProCapabilities
+import `in`.satishyadav.chhayacam.camera.SensorSize
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 
 @Composable
 fun TopCameraBar(
     themeMode: ThemeMode,
+    flashSetting: FlashSetting,
     filterActive: Boolean,
     settingsExpanded: Boolean,
     mirrorFrontCamera: Boolean,
     shutterSoundEnabled: Boolean,
+    volumeKeyShutterEnabled: Boolean,
+    selectedResolution: SensorSize?,
+    rawToggleAvailable: Boolean,
     capabilities: ProCapabilities,
     iconRotation: Float,
     onCycleTheme: () -> Unit,
+    onCycleFlash: () -> Unit,
     onToggleFilters: () -> Unit,
     onSettingsExpandedChange: (Boolean) -> Unit,
     onToggleMirrorFront: () -> Unit,
     onToggleShutterSound: () -> Unit,
+    onToggleVolumeKeyShutter: () -> Unit,
+    onSelectResolution: (SensorSize) -> Unit,
     onOpenAbout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -76,11 +90,19 @@ fun TopCameraBar(
             onClick = onCycleTheme
         )
 
-        // Right: Color Grading/Filters, Three-dot Settings (⋮), and small circular "i" About icon
+        // Right: Flash (when hardware present), Color Filters, Settings (⋮), and small circular "i"
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (capabilities.hasFlashUnit) {
+                FlashToggleButton(
+                    flashSetting = flashSetting,
+                    iconRotation = iconRotation,
+                    onClick = onCycleFlash
+                )
+            }
+
             // Color Grading / Filters button
             Box(
                 modifier = Modifier
@@ -134,63 +156,83 @@ fun TopCameraBar(
                     containerColor = overlay.sheetSurface,
                     shape = RoundedCornerShape(18.dp)
                 ) {
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "Mirror front photo",
-                                    color = overlay.onSurface,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Switch(
-                                    checked = mirrorFrontCamera,
-                                    onCheckedChange = null,
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = overlay.surface,
-                                        checkedTrackColor = overlay.onSurface
-                                    )
-                                )
-                            }
-                        },
+                    SettingsSwitchRow(
+                        label = "Volume key shutter",
+                        checked = volumeKeyShutterEnabled,
+                        onClick = onToggleVolumeKeyShutter
+                    )
+                    SettingsSwitchRow(
+                        label = "Mirror front photo",
+                        checked = mirrorFrontCamera,
                         onClick = onToggleMirrorFront
                     )
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "Shutter sound",
-                                    color = overlay.onSurface,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Switch(
-                                    checked = shutterSoundEnabled,
-                                    onCheckedChange = null,
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = overlay.surface,
-                                        checkedTrackColor = overlay.onSurface
-                                    )
-                                )
-                            }
-                        },
+                    SettingsSwitchRow(
+                        label = "Shutter sound",
+                        checked = shutterSoundEnabled,
                         onClick = onToggleShutterSound
                     )
+
+                    if (capabilities.availablePhotoResolutions.isNotEmpty()) {
+                        HorizontalDivider(color = overlay.controlBorder)
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Photo resolution",
+                                    color = overlay.onSurfaceMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            onClick = {},
+                            enabled = false
+                        )
+                        capabilities.availablePhotoResolutions.forEach { size ->
+                            val isSelected = size == selectedResolution
+                            val isMax = size == capabilities.maxJpegResolution
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = buildString {
+                                                append(size.megaPixelsLabel())
+                                                append(" (${size.formatLabel()})")
+                                                if (isMax) append(" · Max")
+                                            },
+                                            color = overlay.onSurface,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        if (isSelected) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = overlay.onSurface,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    onSelectResolution(size)
+                                    onSettingsExpandedChange(false)
+                                }
+                            )
+                        }
+                    }
+
                     HorizontalDivider(color = overlay.controlBorder)
                     DropdownMenuItem(
                         text = {
-                            val rawSummary = if (capabilities.supportsRawAbove720p) {
-                                "RAW: ${capabilities.maxRawResolution?.formatLabel() ?: "Yes"}"
+                            val rawSummary = if (rawToggleAvailable) {
+                                "RAW ready"
+                            } else if (capabilities.hasRawCapability) {
+                                "RAW needs max >720p"
                             } else {
-                                "RAW >720p: Unavailable"
+                                "No RAW on lens"
                             }
                             Text(
                                 text = "Sensor: ${capabilities.hardwareLevelLabel} · $rawSummary",
@@ -200,18 +242,6 @@ fun TopCameraBar(
                         },
                         onClick = { onSettingsExpandedChange(false) }
                     )
-                    capabilities.maxJpegResolution?.let { jpeg ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "Max resolution: ${jpeg.formatLabel()}",
-                                    color = overlay.onSurfaceMuted,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            },
-                            onClick = { onSettingsExpandedChange(false) }
-                        )
-                    }
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -246,6 +276,76 @@ fun TopCameraBar(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    label: String,
+    checked: Boolean,
+    onClick: () -> Unit
+) {
+    val overlay = ChhayaTheme.overlay
+    DropdownMenuItem(
+        text = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = label,
+                    color = overlay.onSurface,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = checked,
+                    onCheckedChange = null,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = overlay.surface,
+                        checkedTrackColor = overlay.onSurface
+                    )
+                )
+            }
+        },
+        onClick = onClick
+    )
+}
+
+@Composable
+private fun FlashToggleButton(
+    flashSetting: FlashSetting,
+    iconRotation: Float,
+    onClick: () -> Unit
+) {
+    val overlay = ChhayaTheme.overlay
+    val isActive = flashSetting == FlashSetting.ON || flashSetting == FlashSetting.TORCH
+    val icon = when (flashSetting) {
+        FlashSetting.AUTO -> Icons.Rounded.FlashAuto
+        FlashSetting.ON -> Icons.Rounded.FlashOn
+        FlashSetting.OFF -> Icons.Rounded.FlashOff
+        FlashSetting.TORCH -> Icons.Rounded.Highlight
+    }
+
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(if (isActive) overlay.activeChipBackground else overlay.controlSurface)
+            .border(1.dp, overlay.controlBorder, CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "Flash: ${flashSetting.label}" },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (isActive) overlay.activeChipContent else overlay.onSurface,
+            modifier = Modifier
+                .size(19.dp)
+                .graphicsLayer { rotationZ = iconRotation }
+        )
     }
 }
 

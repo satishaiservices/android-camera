@@ -21,6 +21,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -61,6 +62,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -80,8 +82,10 @@ import `in`.satishyadav.chhayacam.camera.CameraViewModel
 import `in`.satishyadav.chhayacam.camera.OrientationHelper
 import `in`.satishyadav.chhayacam.ui.components.AboutDialog
 import `in`.satishyadav.chhayacam.ui.components.BottomCameraBar
+import `in`.satishyadav.chhayacam.ui.components.BurstCounterBadge
 import `in`.satishyadav.chhayacam.ui.components.FilterTray
-import `in`.satishyadav.chhayacam.ui.components.ProControlStrip
+import `in`.satishyadav.chhayacam.ui.components.HistogramOverlay
+import `in`.satishyadav.chhayacam.ui.components.ProControlPanel
 import `in`.satishyadav.chhayacam.ui.components.RecordingTimerBadge
 import `in`.satishyadav.chhayacam.ui.components.TopCameraBar
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
@@ -89,7 +93,8 @@ import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
 @Composable
 fun CameraScreen(
     viewModel: CameraViewModel,
-    uiState: CameraUiState
+    uiState: CameraUiState,
+    volumeShutterTrigger: Int
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -142,6 +147,7 @@ fun CameraScreen(
                 }
 
                 Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.stopBurstShot()
                     orientationListener.disable()
                 }
 
@@ -164,6 +170,27 @@ fun CameraScreen(
         }
     }
 
+    val handleShutterAction = {
+        if (uiState.activeMode == CameraMode.VIDEO) {
+            if (uiState.isRecording) {
+                viewModel.stopRecording()
+            } else if (hasAudioPermission) {
+                viewModel.startRecording(withAudio = true)
+            } else {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        } else {
+            viewModel.capturePhoto()
+        }
+    }
+
+    // Hardware Volume Up / Down shutter trigger
+    LaunchedEffect(volumeShutterTrigger) {
+        if (volumeShutterTrigger > 0 && hasCameraPermission && !uiState.showAboutDialog) {
+            handleShutterAction()
+        }
+    }
+
     if (!hasCameraPermission) {
         PermissionGateScreen(
             showOpenSettings = permissionRequestedOnce,
@@ -173,11 +200,23 @@ fun CameraScreen(
         return
     }
 
-    LaunchedEffect(uiState.activeMode, uiState.lensFacing, hasCameraPermission) {
+    val analysisActive = uiState.activeMode == CameraMode.PRO &&
+        (uiState.histogramEnabled || uiState.focusPeakingEnabled)
+
+    LaunchedEffect(
+        uiState.activeMode,
+        uiState.lensFacing,
+        uiState.captureFormat,
+        uiState.selectedPhotoResolution,
+        analysisActive,
+        hasCameraPermission
+    ) {
         viewModel.bindCamera(lifecycleOwner)
     }
 
     val surfaceRequest by viewModel.surfaceRequest.collectAsStateWithLifecycle()
+    val histogramData by viewModel.histogramData.collectAsStateWithLifecycle()
+    val focusPeakingBitmap by viewModel.focusPeakingBitmap.collectAsStateWithLifecycle()
     val coordinateTransformer = remember { MutableCoordinateTransformer() }
 
     // Smooth shortest-angle rotation for small viewfinder icons (never jumps 270°).
@@ -238,6 +277,19 @@ fun CameraScreen(
             )
         }
 
+        // Optional real-time Focus Peaking overlay (Pro mode only)
+        if (uiState.activeMode == CameraMode.PRO && uiState.focusPeakingEnabled) {
+            focusPeakingBitmap?.let { bmp ->
+                val peakingImage = remember(bmp) { bmp.asImageBitmap() }
+                Image(
+                    bitmap = peakingImage,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
         // Optional non-destructive Coffee look tint overlay when a preset is selected
         if (uiState.activePreset.tintAlpha > 0f) {
             Box(
@@ -256,7 +308,7 @@ fun CameraScreen(
             )
         }
 
-        // Softly translucent top gradient scrim (keeps icons crisp without darkening scene)
+        // Softly translucent top gradient scrim
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -273,7 +325,7 @@ fun CameraScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(220.dp)
+                .height(240.dp)
                 .align(Alignment.BottomCenter)
                 .background(
                     Brush.verticalGradient(
@@ -287,23 +339,44 @@ fun CameraScreen(
             FocusReticle(point = pt, color = overlay.focusReticle)
         }
 
-        // Top Bar: Theme toggle (left), Filters + Settings + small circular "i" (right)
+        // Top Bar: Theme toggle (left), Flash + Filters + Settings + small circular "i" (right)
         TopCameraBar(
             themeMode = uiState.themeMode,
+            flashSetting = uiState.flashSetting,
             filterActive = uiState.showFilterTray || uiState.activePreset.tintAlpha > 0f,
             settingsExpanded = uiState.showSettingsMenu,
             mirrorFrontCamera = uiState.mirrorFrontCamera,
             shutterSoundEnabled = uiState.shutterSoundEnabled,
+            volumeKeyShutterEnabled = uiState.volumeKeyShutterEnabled,
+            selectedResolution = uiState.selectedPhotoResolution,
+            rawToggleAvailable = uiState.isRawToggleAvailable,
             capabilities = uiState.proCapabilities,
             iconRotation = iconRotation,
             onCycleTheme = viewModel::cycleThemeMode,
+            onCycleFlash = viewModel::cycleFlashSetting,
             onToggleFilters = viewModel::toggleFilterTray,
             onSettingsExpandedChange = viewModel::setSettingsMenuExpanded,
             onToggleMirrorFront = viewModel::toggleMirrorFrontCamera,
             onToggleShutterSound = viewModel::toggleShutterSound,
+            onToggleVolumeKeyShutter = viewModel::toggleVolumeKeyShutter,
+            onSelectResolution = viewModel::selectPhotoResolution,
             onOpenAbout = { viewModel.setAboutDialogVisible(true) },
             modifier = Modifier.align(Alignment.TopCenter)
         )
+
+        // Live RGB / Luminance Histogram overlay in top-left below bar (Pro mode only)
+        AnimatedVisibility(
+            visible = uiState.activeMode == CameraMode.PRO &&
+                uiState.histogramEnabled &&
+                histogramData != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(top = 92.dp, start = 16.dp)
+        ) {
+            histogramData?.let { HistogramOverlay(data = it) }
+        }
 
         // Recording timer badge ONLY while actively recording video
         AnimatedVisibility(
@@ -317,10 +390,22 @@ fun CameraScreen(
             RecordingTimerBadge(seconds = uiState.recordingSeconds)
         }
 
-        // Transient error / status toast pill (only on errors)
-        val bannerMessage = uiState.statusMessage ?: uiState.cameraError
+        // Burst count badge ONLY while holding shutter for burst shots
         AnimatedVisibility(
-            visible = bannerMessage != null,
+            visible = uiState.isBursting,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 92.dp)
+        ) {
+            BurstCounterBadge(count = uiState.burstCount)
+        }
+
+        // Transient error / extension fallback pill (never shown on default Photo screen)
+        val bannerMessage = uiState.statusMessage ?: uiState.cameraError ?: uiState.extensionFallbackMessage
+        AnimatedVisibility(
+            visible = bannerMessage != null && !uiState.isRecording && !uiState.isBursting,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -370,10 +455,19 @@ fun CameraScreen(
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
-                ProControlStrip(
+                ProControlPanel(
                     capabilities = uiState.proCapabilities,
                     settings = uiState.proSettings,
+                    activeTab = uiState.activeProTab,
+                    captureFormat = uiState.captureFormat,
+                    rawToggleAvailable = uiState.isRawToggleAvailable,
+                    histogramEnabled = uiState.histogramEnabled,
+                    focusPeakingEnabled = uiState.focusPeakingEnabled,
+                    onSelectTab = viewModel::selectProTab,
                     onUpdateSettings = viewModel::updateProSettings,
+                    onSelectFormat = viewModel::selectCaptureFormat,
+                    onToggleHistogram = viewModel::toggleHistogram,
+                    onToggleFocusPeaking = viewModel::toggleFocusPeaking,
                     onReset = viewModel::resetProSettings,
                     modifier = Modifier.padding(bottom = 10.dp)
                 )
@@ -382,25 +476,16 @@ fun CameraScreen(
             BottomCameraBar(
                 activeMode = uiState.activeMode,
                 isCapturing = uiState.isCapturing,
+                isBursting = uiState.isBursting,
                 isRecording = uiState.isRecording,
                 lastThumbnail = uiState.lastCaptureThumbnail,
                 lastCaptureIsVideo = uiState.lastCaptureIsVideo,
                 iconRotation = iconRotation,
                 cameraFlipCount = uiState.cameraFlipCount,
                 onSelectMode = viewModel::selectMode,
-                onShutterClick = {
-                    if (uiState.activeMode == CameraMode.VIDEO) {
-                        if (uiState.isRecording) {
-                            viewModel.stopRecording()
-                        } else if (hasAudioPermission) {
-                            viewModel.startRecording(withAudio = true)
-                        } else {
-                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    } else {
-                        viewModel.capturePhoto()
-                    }
-                },
+                onShutterClick = handleShutterAction,
+                onBurstStart = viewModel::startBurstShot,
+                onBurstStop = viewModel::stopBurstShot,
                 onThumbnailClick = {
                     uiState.lastCaptureUri?.let { uri ->
                         openMediaInGallery(context, uri, uiState.lastCaptureIsVideo)

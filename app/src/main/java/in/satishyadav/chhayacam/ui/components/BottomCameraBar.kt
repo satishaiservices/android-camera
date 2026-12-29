@@ -9,9 +9,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,13 +36,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -56,6 +60,7 @@ import `in`.satishyadav.chhayacam.ui.theme.CoffeePalette
 fun BottomCameraBar(
     activeMode: CameraMode,
     isCapturing: Boolean,
+    isBursting: Boolean,
     isRecording: Boolean,
     lastThumbnail: Bitmap?,
     lastCaptureIsVideo: Boolean,
@@ -63,6 +68,8 @@ fun BottomCameraBar(
     cameraFlipCount: Int,
     onSelectMode: (CameraMode) -> Unit,
     onShutterClick: () -> Unit,
+    onBurstStart: () -> Unit,
+    onBurstStop: () -> Unit,
     onThumbnailClick: () -> Unit,
     onFlipCamera: () -> Unit,
     modifier: Modifier = Modifier
@@ -96,12 +103,15 @@ fun BottomCameraBar(
                 onClick = onThumbnailClick
             )
 
-            // Center: Circular Shutter button
+            // Center: Circular Shutter button (long-press triggers continuous Burst Shot)
             ShutterButton(
                 isVideoMode = activeMode == CameraMode.VIDEO,
                 isCapturing = isCapturing,
+                isBursting = isBursting,
                 isRecording = isRecording,
-                onClick = onShutterClick
+                onClick = onShutterClick,
+                onBurstStart = onBurstStart,
+                onBurstStop = onBurstStop
             )
 
             // Right: Camera Flip icon
@@ -216,15 +226,18 @@ private fun ThumbnailButton(
 private fun ShutterButton(
     isVideoMode: Boolean,
     isCapturing: Boolean,
+    isBursting: Boolean,
     isRecording: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onBurstStart: () -> Unit,
+    onBurstStop: () -> Unit
 ) {
     val overlay = ChhayaTheme.overlay
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
+    var pressed by remember { mutableStateOf(false) }
 
     val scale by animateFloatAsState(
         targetValue = when {
+            isBursting -> 0.88f
             pressed -> 0.92f
             isCapturing -> 0.95f
             else -> 1f
@@ -245,6 +258,8 @@ private fun ShutterButton(
 
     val innerColor = if (isVideoMode || isRecording) {
         CoffeePalette.RecordingRed
+    } else if (isBursting) {
+        overlay.accent
     } else {
         overlay.shutterInnerFill
     }
@@ -255,17 +270,37 @@ private fun ShutterButton(
             .scale(scale)
             .clip(CircleShape)
             .border(3.dp, overlay.shutterOuterRing, CircleShape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-                onClick = onClick
-            )
+            .pointerInput(isVideoMode) {
+                val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
+                    val upBeforeTimeout = withTimeoutOrNull(longPressTimeout) {
+                        waitForUpOrCancellation()
+                    }
+                    if (upBeforeTimeout != null) {
+                        pressed = false
+                        onClick()
+                    } else if (!isVideoMode) {
+                        try {
+                            onBurstStart()
+                            waitForUpOrCancellation()
+                        } finally {
+                            pressed = false
+                            onBurstStop()
+                        }
+                    } else {
+                        waitForUpOrCancellation()
+                        pressed = false
+                        onClick()
+                    }
+                }
+            }
             .semantics {
                 contentDescription = when {
                     isRecording -> "Stop recording"
                     isVideoMode -> "Start recording"
-                    else -> "Capture photo"
+                    else -> "Capture photo. Hold for burst shot."
                 }
             },
         contentAlignment = Alignment.Center

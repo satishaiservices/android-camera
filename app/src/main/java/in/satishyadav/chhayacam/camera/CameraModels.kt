@@ -6,6 +6,8 @@ import androidx.camera.core.CameraSelector
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
+import kotlin.math.ln
+import kotlin.math.pow
 
 enum class CameraMode(val label: String) {
     PHOTO("Photo"),
@@ -13,6 +15,58 @@ enum class CameraMode(val label: String) {
     PRO("Pro"),
     PORTRAIT("Portrait"),
     NIGHT("Night")
+}
+
+enum class CaptureFormat(val label: String) {
+    JPEG("JPEG"),
+    RAW("RAW"),
+    RAW_JPEG("RAW+JPEG")
+}
+
+enum class FlashSetting(val label: String) {
+    AUTO("Auto"),
+    ON("On"),
+    OFF("Off"),
+    TORCH("Torch");
+
+    fun next(): FlashSetting = when (this) {
+        AUTO -> ON
+        ON -> OFF
+        OFF -> TORCH
+        TORCH -> AUTO
+    }
+}
+
+enum class WhiteBalancePreset(val label: String, val kelvin: Int?) {
+    AUTO("Auto", null),
+    DAYLIGHT("Day", 5500),
+    CLOUDY("Cloudy", 6500),
+    TUNGSTEN("Warm", 3200),
+    FLUORESCENT("Fluor", 4000),
+    SHADE("Shade", 7500)
+}
+
+enum class EdgeModeOption(val label: String, val camera2Value: Int) {
+    OFF("Off", 0),           // CameraMetadata.EDGE_MODE_OFF
+    FAST("Fast", 1),         // CameraMetadata.EDGE_MODE_FAST
+    HIGH_QUALITY("HQ", 2)    // CameraMetadata.EDGE_MODE_HIGH_QUALITY
+}
+
+enum class NoiseReductionOption(val label: String, val camera2Value: Int) {
+    OFF("Off", 0),           // CameraMetadata.NOISE_REDUCTION_MODE_OFF
+    MINIMAL("Min", 3),       // CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+    HIGH_QUALITY("HQ", 2)    // CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+}
+
+enum class ProControlTab(val label: String) {
+    ISO("ISO"),
+    SHUTTER("S"),
+    FOCUS("MF"),
+    WB("WB"),
+    EV("EV"),
+    EDGE("Edge"),
+    NR("NR"),
+    RAW("RAW")
 }
 
 /**
@@ -40,6 +94,12 @@ data class SensorSize(val width: Int, val height: Int) {
     val pixelArea: Long get() = width.toLong() * height.toLong()
 
     fun formatLabel(): String = "${longEdge}×${shortEdge}"
+
+    fun megaPixelsLabel(): String {
+        val mp = pixelArea / 1_000_000.0
+        return if (mp >= 1.0) String.format(java.util.Locale.US, "%.1fMP", mp)
+        else formatLabel()
+    }
 }
 
 data class RawGateResult(
@@ -49,9 +109,10 @@ data class RawGateResult(
 )
 
 /**
- * Enforces the RAW > 720p capability gate per lens.
- * Strictly requires both Camera2 RAW capability AND at least one RAW_SENSOR output strictly
- * larger than 1280×720 (normalized by long/short edge to handle portrait and landscape sensors).
+ * Enforces the strict RAW / DNG capture rule:
+ * 1. Active sensor supports REQUEST_AVAILABLE_CAPABILITIES_RAW
+ * 2. Active photo resolution is the sensor's maximum native resolution
+ * 3. Resolution height (short edge, portrait/landscape normalized) is strictly > 720p
  */
 object RawCapabilityGate {
     const val MIN_LONG_EDGE_PX = 1280
@@ -80,25 +141,70 @@ object RawCapabilityGate {
             maxRawSize = if (exceeds720p) maxRaw else null
         )
     }
+
+    fun isRawToggleAllowed(
+        hasRawCapability: Boolean,
+        supportsRawAbove720p: Boolean,
+        selectedResolution: SensorSize?,
+        maxNativeResolution: SensorSize?
+    ): Boolean {
+        if (!hasRawCapability || !supportsRawAbove720p) return false
+        if (selectedResolution == null || maxNativeResolution == null) return false
+        return selectedResolution == maxNativeResolution &&
+            selectedResolution.shortEdge > MIN_SHORT_EDGE_PX
+    }
 }
 
 /**
- * Pure Kotlin orientation snapping (with hysteresis), target rotation mapping,
- * and shortest-angle rotation calculation for smooth viewfinder icon animation.
+ * Converts a target white-balance color temperature (Kelvin) into approximate inverse
+ * Camera2 RGGB channel gains so warm scenes boost blue and cool scenes boost red.
+ */
+object KelvinToRggb {
+    const val MIN_KELVIN = 2000
+    const val MAX_KELVIN = 10000
+
+    data class Gains(val red: Float, val greenEven: Float, val greenOdd: Float, val blue: Float)
+
+    fun calculate(kelvin: Int): Gains {
+        val temp = kelvin.coerceIn(MIN_KELVIN, MAX_KELVIN) / 100.0
+        val r: Double
+        val g: Double
+        val b: Double
+
+        if (temp <= 66.0) {
+            r = 255.0
+            g = 99.4708025861 * ln(temp) - 161.1195681661
+            b = if (temp <= 19.0) 0.0 else 138.5177312231 * ln(temp - 10.0) - 305.0447927307
+        } else {
+            r = 329.698727446 * (temp - 60.0).pow(-0.1332047592)
+            g = 288.1221695283 * (temp - 60.0).pow(-0.0755148492)
+            b = 255.0
+        }
+
+        val rn = (r.coerceIn(1.0, 255.0)) / 255.0
+        val gn = (g.coerceIn(1.0, 255.0)) / 255.0
+        val bn = (b.coerceIn(1.0, 255.0)) / 255.0
+
+        // Neutralize the illuminant: divide by normalized RGB relative to green.
+        val redGain = (gn / rn).toFloat().coerceIn(0.6f, 4.0f)
+        val blueGain = (gn / bn).toFloat().coerceIn(0.6f, 4.0f)
+        return Gains(red = redGain, greenEven = 1.0f, greenOdd = 1.0f, blue = blueGain)
+    }
+}
+
+/**
+ * Pure Kotlin orientation snapping (with hysteresis) and shortest-angle icon rotation helper.
  */
 object OrientationHelper {
     private const val HYSTERESIS_DEGREES = 15
 
     fun snapDegrees(rawDegrees: Int, previousSnapped: Int): Int {
-        if (rawDegrees < 0) return previousSnapped // ORIENTATION_UNKNOWN (-1)
+        if (rawDegrees < 0) return previousSnapped
         val normalized = ((rawDegrees % 360) + 360) % 360
-
-        // Keep current bucket unless the device rotated well past the 45° boundary.
         val distanceFromPrevious = angularDistance(normalized, previousSnapped)
         if (distanceFromPrevious < 45 + HYSTERESIS_DEGREES) {
             return previousSnapped
         }
-
         return when (normalized) {
             in 45 until 135 -> 90
             in 135 until 225 -> 180
@@ -107,10 +213,6 @@ object OrientationHelper {
         }
     }
 
-    /**
-     * Converts OrientationEventListener snapped degrees (0, 90, 180, 270 clockwise device tilt)
-     * into the counter-rotating icon angle so small viewfinder icons stay upright.
-     */
     fun targetIconRotation(deviceDegrees: Int): Float = when (((deviceDegrees % 360) + 360) % 360) {
         90 -> -90f
         180 -> 180f
@@ -118,9 +220,6 @@ object OrientationHelper {
         else -> 0f
     }
 
-    /**
-     * Computes a continuous rotation target taking the shortest angular path (never spins 270°).
-     */
     fun shortestAngleTarget(currentAngle: Float, deviceDegrees: Int): Float {
         val desired = targetIconRotation(deviceDegrees)
         var delta = (desired - currentAngle) % 360f
@@ -135,18 +234,34 @@ object OrientationHelper {
     }
 }
 
+class HistogramData(
+    val luminance: FloatArray,
+    val red: FloatArray,
+    val green: FloatArray,
+    val blue: FloatArray
+)
+
 data class ProCapabilities(
     val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
     val hardwareLevelLabel: String = "Unknown",
+    val hasFlashUnit: Boolean = false,
     val supportsManualSensor: Boolean = false,
+    val supportsAeLock: Boolean = false,
+    val supportsManualAwbKelvin: Boolean = false,
+    val availableWbPresets: List<WhiteBalancePreset> = listOf(WhiteBalancePreset.AUTO),
+    val availableEdgeModes: List<EdgeModeOption> = emptyList(),
+    val availableNoiseReductionModes: List<NoiseReductionOption> = emptyList(),
     val hasRawCapability: Boolean = false,
     val supportsRawAbove720p: Boolean = false,
+    val supportsRawOutputFormat: Boolean = false,
+    val supportsRawJpegOutputFormat: Boolean = false,
     val maxRawResolution: SensorSize? = null,
     val maxJpegResolution: SensorSize? = null,
+    val availablePhotoResolutions: List<SensorSize> = emptyList(),
     val isoMin: Int = 100,
     val isoMax: Int = 1600,
-    val exposureTimeMinNs: Long = 1_000_000L,   // 1/1000 s
-    val exposureTimeMaxNs: Long = 100_000_000L, // 1/10 s
+    val exposureTimeMinNs: Long = 1_000_000L,
+    val exposureTimeMaxNs: Long = 100_000_000L,
     val minFocusDistance: Float = 0f,
     val evMin: Int = -4,
     val evMax: Int = 4,
@@ -155,15 +270,20 @@ data class ProCapabilities(
 
 data class ProSettings(
     val manualExposureEnabled: Boolean = false,
+    val aeLocked: Boolean = false,
     val iso: Int = 200,
-    val exposureTimeNs: Long = 8_333_333L, // ~1/120 s
-    val focusDistance: Float? = null,      // null = continuous AF
-    val evIndex: Int = 0
+    val exposureTimeNs: Long = 8_333_333L,
+    val focusDistance: Float? = null,
+    val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
+    val manualWbKelvinEnabled: Boolean = false,
+    val wbKelvin: Int = 5500,
+    val evIndex: Int = 0,
+    val edgeMode: EdgeModeOption? = null,
+    val noiseReductionMode: NoiseReductionOption? = null
 )
 
 /**
- * Pure state-transition helpers for front/back lens switching so unit tests can directly
- * verify capability resets and RAW > 720p re-evaluation without Android dependencies.
+ * Pure state-transition helpers for front/back lens switching and RAW gating.
  */
 object LensSwitchEvaluator {
     fun onLensSwitchRequested(current: CameraUiState, nextLensFacing: Int): CameraUiState {
@@ -171,10 +291,12 @@ object LensSwitchEvaluator {
             lensFacing = nextLensFacing,
             cameraFlipCount = current.cameraFlipCount + 1,
             extensionActiveLabel = null,
+            extensionFallbackMessage = null,
             zoomRatio = 1f,
             focusPoint = null,
-            // Immediately clear previous lens capabilities so stale back/front RAW or manual
-            // flags are never carried over while the new lens is rebinding.
+            flashSetting = FlashSetting.OFF,
+            captureFormat = CaptureFormat.JPEG,
+            selectedPhotoResolution = null,
             proCapabilities = ProCapabilities(lensFacing = nextLensFacing),
             proSettings = ProSettings()
         )
@@ -184,9 +306,27 @@ object LensSwitchEvaluator {
         current: CameraUiState,
         probedCapabilities: ProCapabilities
     ): CameraUiState {
+        val selectedRes = current.selectedPhotoResolution
+            ?.takeIf { it in probedCapabilities.availablePhotoResolutions }
+            ?: probedCapabilities.maxJpegResolution
+
+        val rawAllowed = RawCapabilityGate.isRawToggleAllowed(
+            hasRawCapability = probedCapabilities.hasRawCapability,
+            supportsRawAbove720p = probedCapabilities.supportsRawAbove720p,
+            selectedResolution = selectedRes,
+            maxNativeResolution = probedCapabilities.maxJpegResolution
+        )
+        val safeFormat = sanitizeCaptureFormat(current.captureFormat, probedCapabilities, rawAllowed)
+
         val clampedPro = current.proSettings.copy(
             manualExposureEnabled = current.proSettings.manualExposureEnabled &&
                 probedCapabilities.supportsManualSensor,
+            aeLocked = current.proSettings.aeLocked && probedCapabilities.supportsAeLock,
+            manualWbKelvinEnabled = current.proSettings.manualWbKelvinEnabled &&
+                probedCapabilities.supportsManualAwbKelvin,
+            wbPreset = current.proSettings.wbPreset
+                .takeIf { it in probedCapabilities.availableWbPresets }
+                ?: WhiteBalancePreset.AUTO,
             iso = current.proSettings.iso.coerceIn(
                 probedCapabilities.isoMin,
                 probedCapabilities.isoMax
@@ -203,12 +343,60 @@ object LensSwitchEvaluator {
                 current.proSettings.focusDistance?.coerceIn(0f, probedCapabilities.minFocusDistance)
             } else {
                 null
-            }
+            },
+            edgeMode = current.proSettings.edgeMode
+                ?.takeIf { it in probedCapabilities.availableEdgeModes },
+            noiseReductionMode = current.proSettings.noiseReductionMode
+                ?.takeIf { it in probedCapabilities.availableNoiseReductionModes }
         )
+
         return current.copy(
             proCapabilities = probedCapabilities,
-            proSettings = clampedPro
+            proSettings = clampedPro,
+            selectedPhotoResolution = selectedRes,
+            captureFormat = safeFormat,
+            flashSetting = if (probedCapabilities.hasFlashUnit) current.flashSetting else FlashSetting.OFF,
+            activeProTab = if (current.activeProTab == ProControlTab.RAW && !rawAllowed) {
+                ProControlTab.ISO
+            } else {
+                current.activeProTab
+            }
         )
+    }
+
+    fun onPhotoResolutionSelected(current: CameraUiState, newResolution: SensorSize): CameraUiState {
+        val rawAllowed = RawCapabilityGate.isRawToggleAllowed(
+            hasRawCapability = current.proCapabilities.hasRawCapability,
+            supportsRawAbove720p = current.proCapabilities.supportsRawAbove720p,
+            selectedResolution = newResolution,
+            maxNativeResolution = current.proCapabilities.maxJpegResolution
+        )
+        return current.copy(
+            selectedPhotoResolution = newResolution,
+            captureFormat = sanitizeCaptureFormat(current.captureFormat, current.proCapabilities, rawAllowed),
+            activeProTab = if (!rawAllowed && current.activeProTab == ProControlTab.RAW) {
+                ProControlTab.ISO
+            } else {
+                current.activeProTab
+            }
+        )
+    }
+
+    private fun sanitizeCaptureFormat(
+        requested: CaptureFormat,
+        caps: ProCapabilities,
+        rawAllowed: Boolean
+    ): CaptureFormat {
+        if (!rawAllowed) return CaptureFormat.JPEG
+        return when (requested) {
+            CaptureFormat.JPEG -> CaptureFormat.JPEG
+            CaptureFormat.RAW -> if (caps.supportsRawOutputFormat) CaptureFormat.RAW else CaptureFormat.JPEG
+            CaptureFormat.RAW_JPEG -> when {
+                caps.supportsRawJpegOutputFormat -> CaptureFormat.RAW_JPEG
+                caps.supportsRawOutputFormat -> CaptureFormat.RAW
+                else -> CaptureFormat.JPEG
+            }
+        }
     }
 }
 
@@ -219,7 +407,12 @@ data class CameraUiState(
     val cameraFlipCount: Int = 0,
     val deviceOrientationDegrees: Int = 0,
     val activePreset: ColorPreset = ColorPreset.ORIGINAL,
+    val flashSetting: FlashSetting = FlashSetting.AUTO,
+    val captureFormat: CaptureFormat = CaptureFormat.JPEG,
+    val selectedPhotoResolution: SensorSize? = null,
     val isCapturing: Boolean = false,
+    val isBursting: Boolean = false,
+    val burstCount: Int = 0,
     val isRecording: Boolean = false,
     val recordingSeconds: Long = 0L,
     val lastCaptureUri: Uri? = null,
@@ -231,7 +424,12 @@ data class CameraUiState(
     val maxZoomRatio: Float = 1f,
     val mirrorFrontCamera: Boolean = true,
     val shutterSoundEnabled: Boolean = true,
+    val volumeKeyShutterEnabled: Boolean = true,
     val extensionActiveLabel: String? = null,
+    val extensionFallbackMessage: String? = null,
+    val activeProTab: ProControlTab = ProControlTab.ISO,
+    val focusPeakingEnabled: Boolean = false,
+    val histogramEnabled: Boolean = false,
     val proCapabilities: ProCapabilities = ProCapabilities(),
     val proSettings: ProSettings = ProSettings(),
     val showFilterTray: Boolean = false,
@@ -239,4 +437,12 @@ data class CameraUiState(
     val showAboutDialog: Boolean = false,
     val statusMessage: String? = null,
     val cameraError: String? = null
-)
+) {
+    val isRawToggleAvailable: Boolean
+        get() = RawCapabilityGate.isRawToggleAllowed(
+            hasRawCapability = proCapabilities.hasRawCapability,
+            supportsRawAbove720p = proCapabilities.supportsRawAbove720p,
+            selectedResolution = selectedPhotoResolution,
+            maxNativeResolution = proCapabilities.maxJpegResolution
+        ) && (proCapabilities.supportsRawOutputFormat || proCapabilities.supportsRawJpegOutputFormat)
+}

@@ -25,11 +25,20 @@ data class LastMedia(
  */
 class MediaRepository(private val context: Context) {
 
-    fun createPhotoContentValues(): ContentValues {
-        val name = "Chhaya_${timestamp()}"
+    fun createPhotoContentValues(suffix: String = ""): ContentValues {
+        val name = "Chhaya_${timestamp()}$suffix"
         return ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, PHOTOS_RELATIVE_PATH)
+        }
+    }
+
+    fun createRawContentValues(suffix: String = ""): ContentValues {
+        val name = "Chhaya_${timestamp()}$suffix.dng"
+        return ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
             put(MediaStore.Images.Media.RELATIVE_PATH, PHOTOS_RELATIVE_PATH)
         }
     }
@@ -112,7 +121,7 @@ class MediaRepository(private val context: Context) {
     }
 
     private fun timestamp(): String =
-        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
     companion object {
         const val PHOTOS_RELATIVE_PATH = "DCIM/ChhayaCam"

@@ -1,6 +1,7 @@
 package `in`.satishyadav.chhayacam.camera
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.SurfaceRequest
@@ -17,6 +18,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -25,11 +28,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val cameraController = CameraController(application, mediaRepository)
 
     val surfaceRequest: StateFlow<SurfaceRequest?> = cameraController.surfaceRequest
+    val histogramData: StateFlow<HistogramData?> = cameraController.histogramData
+    val focusPeakingBitmap: StateFlow<Bitmap?> = cameraController.focusPeakingBitmap
 
     private val _uiState = MutableStateFlow(
         CameraUiState(
             mirrorFrontCamera = preferences.mirrorFrontCamera,
-            shutterSoundEnabled = preferences.shutterSoundEnabled
+            shutterSoundEnabled = preferences.shutterSoundEnabled,
+            volumeKeyShutterEnabled = preferences.volumeKeyShutterEnabled
         )
     )
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -37,6 +43,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timerJob: Job? = null
     private var messageJob: Job? = null
     private var focusClearJob: Job? = null
+    private var burstJob: Job? = null
 
     init {
         refreshLatestMedia()
@@ -44,13 +51,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun bindCamera(lifecycleOwner: LifecycleOwner) {
         val snapshot = _uiState.value
+        val analysisNeeded = snapshot.activeMode == CameraMode.PRO &&
+            (snapshot.histogramEnabled || snapshot.focusPeakingEnabled)
+        cameraController.setAnalysisFlags(snapshot.histogramEnabled, snapshot.focusPeakingEnabled)
+
         viewModelScope.launch {
             try {
                 val info = cameraController.bind(
                     lifecycleOwner = lifecycleOwner,
                     mode = snapshot.activeMode,
                     lensFacing = snapshot.lensFacing,
-                    mirrorFrontCamera = snapshot.mirrorFrontCamera
+                    requestedFormat = snapshot.captureFormat,
+                    selectedResolution = snapshot.selectedPhotoResolution,
+                    flashSetting = snapshot.flashSetting,
+                    enableAnalysis = analysisNeeded
                 )
                 _uiState.update { current ->
                     val withCapabilities = LensSwitchEvaluator.onLensCapabilitiesProbed(
@@ -59,6 +73,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     )
                     withCapabilities.copy(
                         extensionActiveLabel = info.extensionActiveLabel,
+                        extensionFallbackMessage = info.extensionFallbackMessage,
                         minZoomRatio = info.minZoomRatio,
                         maxZoomRatio = info.maxZoomRatio,
                         zoomRatio = 1f.coerceIn(info.minZoomRatio, info.maxZoomRatio),
@@ -81,19 +96,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(themeMode = it.themeMode.next()) }
     }
 
+    fun cycleFlashSetting() {
+        if (!_uiState.value.proCapabilities.hasFlashUnit) return
+        val next = _uiState.value.flashSetting.next()
+        _uiState.update { it.copy(flashSetting = next) }
+        cameraController.applyFlashSetting(next)
+    }
+
     fun selectMode(mode: CameraMode) {
+        stopBurstShot()
         if (_uiState.value.isRecording) {
             stopRecording()
         }
         _uiState.update {
             it.copy(
                 activeMode = mode,
+                extensionFallbackMessage = null,
                 showFilterTray = false
             )
         }
     }
 
     fun toggleLensFacing() {
+        stopBurstShot()
         if (_uiState.value.isRecording) {
             stopRecording()
         }
@@ -114,6 +139,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(deviceOrientationDegrees = snapped) }
             cameraController.updateDeviceOrientation(snapped)
         }
+    }
+
+    fun selectPhotoResolution(size: SensorSize) {
+        _uiState.update { current ->
+            LensSwitchEvaluator.onPhotoResolutionSelected(current, size)
+        }
+    }
+
+    fun selectCaptureFormat(format: CaptureFormat) {
+        val state = _uiState.value
+        if (format != CaptureFormat.JPEG && !state.isRawToggleAvailable) return
+        _uiState.update { it.copy(captureFormat = format) }
+    }
+
+    fun selectProTab(tab: ProControlTab) {
+        _uiState.update { it.copy(activeProTab = tab) }
+    }
+
+    fun toggleFocusPeaking() {
+        val next = !_uiState.value.focusPeakingEnabled
+        _uiState.update { it.copy(focusPeakingEnabled = next) }
+        cameraController.setAnalysisFlags(_uiState.value.histogramEnabled, next)
+    }
+
+    fun toggleHistogram() {
+        val next = !_uiState.value.histogramEnabled
+        _uiState.update { it.copy(histogramEnabled = next) }
+        cameraController.setAnalysisFlags(next, _uiState.value.focusPeakingEnabled)
     }
 
     fun toggleFilterTray() {
@@ -163,6 +216,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(shutterSoundEnabled = next) }
     }
 
+    fun toggleVolumeKeyShutter() {
+        val next = !_uiState.value.volumeKeyShutterEnabled
+        preferences.volumeKeyShutterEnabled = next
+        _uiState.update { it.copy(volumeKeyShutterEnabled = next) }
+    }
+
     fun updateProSettings(transform: (ProSettings) -> ProSettings) {
         val current = _uiState.value
         val updated = transform(current.proSettings)
@@ -174,10 +233,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val caps = _uiState.value.proCapabilities
         val defaults = ProSettings(
             manualExposureEnabled = false,
+            aeLocked = false,
             iso = 200.coerceIn(caps.isoMin, caps.isoMax),
             exposureTimeNs = 8_333_333L.coerceIn(caps.exposureTimeMinNs, caps.exposureTimeMaxNs),
             focusDistance = null,
-            evIndex = 0
+            wbPreset = WhiteBalancePreset.AUTO,
+            manualWbKelvinEnabled = false,
+            wbKelvin = 5500,
+            evIndex = 0,
+            edgeMode = null,
+            noiseReductionMode = null
         )
         _uiState.update { it.copy(proSettings = defaults) }
         cameraController.applyProSettings(defaults, caps)
@@ -201,7 +266,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun capturePhoto() {
         val state = _uiState.value
-        if (state.isCapturing) return
+        if (state.isCapturing || state.isBursting) return
         _uiState.update { it.copy(isCapturing = true) }
 
         cameraController.takePhoto(
@@ -217,6 +282,51 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 showStatusMessage(message)
             }
         )
+    }
+
+    /**
+     * Continuous Burst Shot triggered by long-pressing the Shutter button.
+     * Fires sequentially until released so older Android 10 ISPs stay responsive and crash-free.
+     */
+    fun startBurstShot() {
+        val state = _uiState.value
+        if (state.activeMode == CameraMode.VIDEO || state.isBursting) return
+        burstJob?.cancel()
+        _uiState.update { it.copy(isBursting = true, burstCount = 0) }
+
+        burstJob = viewModelScope.launch {
+            var shotIndex = 0
+            while (_uiState.value.isBursting && shotIndex < MAX_BURST_SHOTS) {
+                shotIndex += 1
+                val snap = _uiState.value
+                val savedUri = suspendCancellableCoroutine<Uri?> { cont ->
+                    cameraController.takePhoto(
+                        lensFacing = snap.lensFacing,
+                        mirrorFrontCamera = snap.mirrorFrontCamera,
+                        playSound = false,
+                        burstSuffix = "_B${shotIndex.toString().padStart(2, '0')}",
+                        onSaved = { uri -> if (cont.isActive) cont.resume(uri) },
+                        onError = { if (cont.isActive) cont.resume(null) }
+                    )
+                }
+                if (savedUri != null) {
+                    _uiState.update { it.copy(burstCount = shotIndex) }
+                    onMediaCaptured(savedUri, isVideo = false)
+                } else {
+                    break
+                }
+                delay(65L)
+            }
+            _uiState.update { it.copy(isBursting = false, burstCount = 0) }
+        }
+    }
+
+    fun stopBurstShot() {
+        burstJob?.cancel()
+        burstJob = null
+        if (_uiState.value.isBursting) {
+            _uiState.update { it.copy(isBursting = false, burstCount = 0) }
+        }
     }
 
     fun startRecording(withAudio: Boolean) {
@@ -300,7 +410,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        stopBurstShot()
         stopTimer()
         cameraController.release()
+    }
+
+    private companion object {
+        const val MAX_BURST_SHOTS = 30
     }
 }
