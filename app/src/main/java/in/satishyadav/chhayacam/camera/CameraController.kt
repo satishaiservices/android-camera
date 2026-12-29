@@ -250,11 +250,18 @@ class CameraController(
         val previewBuilder = Preview.Builder()
             .setTargetRotation(Surface.ROTATION_0)
 
-        if (mode == CameraMode.VIDEO && (selectedVideoFps == 30 || selectedVideoFps == 60)) {
-            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
-                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                Range(selectedVideoFps, selectedVideoFps)
+        if (mode == CameraMode.VIDEO) {
+            val extender = Camera2Interop.Extender(previewBuilder)
+            extender.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
             )
+            if (selectedVideoFps == 30 || selectedVideoFps == 60) {
+                extender.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                    Range(selectedVideoFps, selectedVideoFps)
+                )
+            }
         }
 
         val preview = previewBuilder.build().apply {
@@ -264,6 +271,13 @@ class CameraController(
         }
 
         val shouldApplyGpuFilter = activeFilter != FilmFilter.ORIGINAL
+        val isRawOutput = desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW ||
+            desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG
+        val effectTargets = CameraEffectTargetPolicy.resolveTargets(
+            isVideoMode = mode == CameraMode.VIDEO,
+            shouldApplyFilter = shouldApplyGpuFilter,
+            isRawCapture = isRawOutput
+        )
 
         val boundCamera: Camera = if (mode == CameraMode.VIDEO) {
             val preferredQuality = mapSizeToQuality(selectedVideoResolution)
@@ -293,10 +307,10 @@ class CameraController(
                 .addUseCase(preview)
                 .addUseCase(vc)
                 .apply {
-                    if (shouldApplyGpuFilter) {
+                    if (effectTargets != CameraEffectTargetPolicy.TARGET_NONE) {
                         addEffect(
                             ColorGradingCameraEffect(
-                                targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+                                targets = effectTargets,
                                 processor = colorProcessor,
                                 onError = {}
                             )
@@ -320,14 +334,6 @@ class CameraController(
             videoCapture = null
             imageCapture = capture
             activeOutputFormat = desiredOutputFormat
-
-            // RAW/DNG MUST stay untouched raw sensor data — exclude IMAGE_CAPTURE from GPU effect when RAW is active.
-            val effectTargets = when {
-                !shouldApplyGpuFilter -> 0
-                desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW ||
-                    desiredOutputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> CameraEffect.PREVIEW
-                else -> CameraEffect.PREVIEW or CameraEffect.IMAGE_CAPTURE
-            }
 
             val shouldBindAnalysis = (enableAnalysis && mode == CameraMode.PRO) ||
                 activeExtraMode == ExtraMode.QR_SCANNER
@@ -1034,9 +1040,15 @@ class CameraController(
         }
     }
 
+    fun isRecordingActive(): Boolean = activeRecording != null
+
     fun stopVideoRecording() {
-        activeRecording?.stop()
-        activeRecording = null
+        // Do NOT null out activeRecording here — wait strictly for VideoRecordEvent.Finalize
+        // so the UI never fake-stops while CameraX is still recording in the background.
+        try {
+            activeRecording?.stop()
+        } catch (_: Exception) {
+        }
     }
 
     fun release() {

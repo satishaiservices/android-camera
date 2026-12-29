@@ -138,13 +138,30 @@ fun CameraScreen(
         viewModel.startRecording(withAudio = granted)
     }
 
-    // Location permission requested ONLY when user toggles GPS Location Tag ON in Settings.
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         viewModel.setGpsLocationTagEnabled(granted)
+    }
+
+    // Custom Save Folder picker via Storage Access Framework (SAF)
+    val saveFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+                val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                val display = docId.substringAfter(':').ifBlank { docId }
+                viewModel.setCustomSaveFolder(treeUri.toString(), display)
+            } catch (_: Exception) {
+                viewModel.resetSaveFolderToDefault()
+            }
+        }
     }
 
     // Horizon Leveler accelerometer sensor (active ONLY when toggle is ON)
@@ -191,8 +208,9 @@ fun CameraScreen(
                     }
                 }
 
-                Lifecycle.Event.ON_PAUSE -> {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     viewModel.stopBurstShot()
+                    viewModel.stopRecordingIfActive()
                     orientationListener.disable()
                 }
 
@@ -463,41 +481,153 @@ fun CameraScreen(
             }
         }
 
-        // Offline QR Scanner decoded result card
+        // Panorama capture guidance bar (center alignment line, thumbnails, progress, Done/Stitch)
         AnimatedVisibility(
-            visible = uiState.activeExtraMode == ExtraMode.QR_SCANNER && !qrResult.isNullOrBlank(),
+            visible = uiState.activeExtraMode == ExtraMode.PANORAMA,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.Center)
-                .padding(horizontal = 24.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
         ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = overlay.sheetSurface.copy(alpha = 0.80f),
+                modifier = Modifier.border(1.dp, overlay.controlBorder, RoundedCornerShape(18.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = when {
+                            uiState.panoramaFrameCount == 0 -> "Tap shutter to start · Pan slowly right →"
+                            uiState.panoramaFrameCount == 1 -> "Pan slowly right → · Keep arrow centered"
+                            else -> "Keep arrow centered · ${uiState.panoramaFrameCount} frames captured"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = overlay.onSurface
+                    )
+                    // Horizontal center alignment strip + live captured thumbnails
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(overlay.controlSurface)
+                            .border(1.dp, overlay.controlBorder, RoundedCornerShape(10.dp))
+                    ) {
+                        // Horizontal guide line
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .align(Alignment.Center)
+                                .background(overlay.onSurface.copy(alpha = 0.45f))
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            uiState.panoramaThumbnails.forEach { thumb ->
+                                val bmp = remember(thumb) { thumb.asImageBitmap() }
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                )
+                            }
+                            repeat((6 - uiState.panoramaThumbnails.size).coerceAtLeast(0)) {
+                                Box(modifier = Modifier.weight(1f))
+                            }
+                        }
+                        // Center alignment arrow/crosshair
+                        Box(
+                            modifier = Modifier
+                                .size(2.dp, 26.dp)
+                                .align(Alignment.Center)
+                                .background(overlay.onSurface)
+                        )
+                    }
+                    if (uiState.panoramaFrameCount >= 2) {
+                        Text(
+                            text = "Done · Stitch Panorama",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = overlay.surface,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(overlay.onSurface)
+                                .clickable { viewModel.finishPanoramaStitch() }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Offline QR Scanner decoded bottom sheet / pill with Copy and Open (URL) actions
+        AnimatedVisibility(
+            visible = uiState.activeExtraMode == ExtraMode.QR_SCANNER && !qrResult.isNullOrBlank(),
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 18.dp, end = 18.dp, bottom = 180.dp)
+        ) {
+            val decoded = qrResult.orEmpty()
+            val isOpenable = decoded.startsWith("http://", ignoreCase = true) ||
+                decoded.startsWith("https://", ignoreCase = true) ||
+                decoded.startsWith("mailto:", ignoreCase = true) ||
+                decoded.startsWith("tel:", ignoreCase = true)
+
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = overlay.sheetSurface,
-                modifier = Modifier.border(1.dp, overlay.controlBorder, RoundedCornerShape(20.dp))
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, overlay.controlBorder, RoundedCornerShape(20.dp))
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "QR Detected",
+                        text = if (decoded.startsWith("WIFI:", ignoreCase = true)) "Wi-Fi QR Detected"
+                        else if (isOpenable) "Link Detected"
+                        else "QR / Barcode Detected",
                         style = MaterialTheme.typography.titleMedium,
                         color = overlay.onSurface
                     )
                     Text(
-                        text = qrResult.orEmpty(),
+                        text = decoded,
                         style = MaterialTheme.typography.bodySmall,
                         color = overlay.onSurfaceMuted
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("QR", qrResult.orEmpty()))
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("QR", decoded))
                             viewModel.clearQrScanResult()
                         }) {
                             Text("Copy", color = overlay.onSurface)
+                        }
+                        if (isOpenable) {
+                            TextButton(onClick = {
+                                try {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(decoded)))
+                                } catch (_: Exception) {
+                                }
+                                viewModel.clearQrScanResult()
+                            }) {
+                                Text("Open", color = overlay.onSurface)
+                            }
                         }
                         TextButton(onClick = { viewModel.clearQrScanResult() }) {
                             Text("Dismiss", color = overlay.onSurfaceMuted)
@@ -669,6 +799,7 @@ fun CameraScreen(
                 isBursting = uiState.isBursting,
                 isRecording = uiState.isRecording,
                 isRecordingPaused = uiState.isRecordingPaused,
+                recordingPhase = uiState.recordingPhase,
                 isMicMuted = uiState.isMicMuted,
                 lastThumbnail = uiState.lastCaptureThumbnail,
                 lastCaptureIsVideo = uiState.lastCaptureIsVideo,
@@ -726,6 +857,8 @@ fun CameraScreen(
                         }
                     }
                 },
+                onChangeSaveFolder = { saveFolderPickerLauncher.launch(null) },
+                onResetSaveFolder = { viewModel.resetSaveFolderToDefault() },
                 onUpdateWatermark = viewModel::updateWatermarkSettings
             )
         }

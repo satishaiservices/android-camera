@@ -90,6 +90,126 @@ data class MediaExifMetadata(
     val location: String?
 )
 
+enum class VideoRecordingPhase {
+    IDLE,
+    STARTING,
+    RECORDING,
+    PAUSED,
+    STOPPING
+}
+
+/**
+ * Pure video recording state machine strictly driven by CameraX VideoRecordEvent callbacks.
+ * Never fake-stops the UI before Finalize fires.
+ */
+object VideoRecordingStateMachine {
+    fun onStartRequested(current: VideoRecordingPhase): VideoRecordingPhase =
+        if (current == VideoRecordingPhase.IDLE) VideoRecordingPhase.STARTING else current
+
+    fun onEventStart(): VideoRecordingPhase = VideoRecordingPhase.RECORDING
+
+    fun onEventPause(current: VideoRecordingPhase): VideoRecordingPhase =
+        if (current == VideoRecordingPhase.RECORDING) VideoRecordingPhase.PAUSED else current
+
+    fun onEventResume(current: VideoRecordingPhase): VideoRecordingPhase =
+        if (current == VideoRecordingPhase.PAUSED) VideoRecordingPhase.RECORDING else current
+
+    fun onStopRequested(current: VideoRecordingPhase): VideoRecordingPhase =
+        if (current == VideoRecordingPhase.RECORDING || current == VideoRecordingPhase.PAUSED || current == VideoRecordingPhase.STARTING) {
+            VideoRecordingPhase.STOPPING
+        } else {
+            current
+        }
+
+    fun onEventFinalize(): VideoRecordingPhase = VideoRecordingPhase.IDLE
+}
+
+/**
+ * Guarantees CameraEffect target bitmask NEVER uses the unsupported PREVIEW | IMAGE_CAPTURE pair.
+ * Photo/Pro/Portrait/Night filters use PREVIEW for live look + JPEG bitmap post-processing on save,
+ * leaving RAW/DNG sensor data untouched.
+ */
+object CameraEffectTargetPolicy {
+    const val TARGET_NONE = 0
+    const val TARGET_PREVIEW = 1              // CameraEffect.PREVIEW
+    const val TARGET_VIDEO_CAPTURE = 2        // CameraEffect.VIDEO_CAPTURE
+    const val TARGET_PREVIEW_AND_VIDEO = 3    // CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+
+    fun resolveTargets(
+        isVideoMode: Boolean,
+        shouldApplyFilter: Boolean,
+        isRawCapture: Boolean
+    ): Int {
+        if (!shouldApplyFilter) return TARGET_NONE
+        return if (isVideoMode) {
+            TARGET_PREVIEW_AND_VIDEO
+        } else {
+            // Never return PREVIEW | IMAGE_CAPTURE (unsupported by CameraX).
+            // Live viewfinder gets the GPU shader; JPEG save gets the filter baked on IO thread;
+            // RAW/DNG stays untouched raw sensor data.
+            TARGET_PREVIEW
+        }
+    }
+
+    fun isSupportedBitmask(targets: Int): Boolean =
+        targets == TARGET_NONE ||
+            targets == TARGET_PREVIEW ||
+            targets == TARGET_VIDEO_CAPTURE ||
+            targets == TARGET_PREVIEW_AND_VIDEO
+}
+
+/**
+ * Save folder policy: defaults to DCIM/ChhayaCam/, supports custom SAF tree URIs,
+ * and falls back cleanly when unset or permission is revoked.
+ */
+object SaveFolderPolicy {
+    const val DEFAULT_DISPLAY_PATH = "DCIM/ChhayaCam/"
+
+    data class ResolvedFolder(
+        val treeUriString: String?,
+        val displayPath: String,
+        val isCustom: Boolean
+    )
+
+    fun resolve(
+        customTreeUri: String?,
+        customDisplayName: String?,
+        hasPersistedPermission: Boolean
+    ): ResolvedFolder {
+        if (!customTreeUri.isNullOrBlank() && hasPersistedPermission) {
+            val label = customDisplayName?.takeIf { it.isNotBlank() } ?: "Custom Folder"
+            return ResolvedFolder(
+                treeUriString = customTreeUri,
+                displayPath = label,
+                isCustom = true
+            )
+        }
+        return ResolvedFolder(
+            treeUriString = null,
+            displayPath = DEFAULT_DISPLAY_PATH,
+            isCustom = false
+        )
+    }
+}
+
+/**
+ * Pure helper for ordering recent media items newest-first in the preview pager.
+ */
+object MediaPagerHelper {
+    fun sortNewestFirst(items: List<MediaItem>): List<MediaItem> =
+        items.sortedWith(compareByDescending<MediaItem> { it.dateAddedSec }.thenByDescending { it.displayName })
+
+    fun orderNewestFirst(entries: List<Pair<Long, String>>): List<String> =
+        entries.sortedWith(compareByDescending<Pair<Long, String>> { it.first }.thenByDescending { it.second })
+            .map { it.second }
+
+    fun isVideoItem(item: MediaItem): Boolean =
+        isVideoFileName(item.displayName, item.isVideo)
+
+    fun isVideoFileName(displayName: String, isVideoFlag: Boolean = false): Boolean =
+        isVideoFlag || displayName.endsWith(".mp4", ignoreCase = true)
+}
+
 enum class CaptureFormat(val label: String) {
     JPEG("JPEG"),
     RAW("RAW"),
@@ -576,6 +696,7 @@ data class CameraUiState(
     val burstCount: Int = 0,
     val isRecording: Boolean = false,
     val isRecordingPaused: Boolean = false,
+    val recordingPhase: VideoRecordingPhase = VideoRecordingPhase.IDLE,
     val isMicMuted: Boolean = false,
     val recordingSeconds: Long = 0L,
     val lastCaptureUri: Uri? = null,
@@ -593,12 +714,15 @@ data class CameraUiState(
     val horizonLevelerEnabled: Boolean = false,
     val horizonTiltDegrees: Float = 0f,
     val gpsLocationTagEnabled: Boolean = false,
+    val saveFolderDisplayPath: String = SaveFolderPolicy.DEFAULT_DISPLAY_PATH,
+    val isCustomSaveFolder: Boolean = false,
     val watermarkSettings: WatermarkSettings = WatermarkSettings(),
     val activeExtraMode: ExtraMode? = null,
     val timeLapseIntervalSec: Int = 2,
     val isTimeLapseRunning: Boolean = false,
     val timeLapseFrameCount: Int = 0,
     val panoramaFrameCount: Int = 0,
+    val panoramaThumbnails: List<Bitmap> = emptyList(),
     val qrScanResult: String? = null,
     val extensionActiveLabel: String? = null,
     val extensionFallbackMessage: String? = null,

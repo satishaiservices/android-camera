@@ -42,6 +42,14 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_GPS_TAG, false)
         set(value) { prefs.edit().putBoolean(KEY_GPS_TAG, value).apply() }
 
+    var customSaveFolderUri: String?
+        get() = prefs.getString(KEY_SAVE_FOLDER_URI, null)
+        set(value) { prefs.edit().putString(KEY_SAVE_FOLDER_URI, value).apply() }
+
+    var customSaveFolderName: String?
+        get() = prefs.getString(KEY_SAVE_FOLDER_NAME, null)
+        set(value) { prefs.edit().putString(KEY_SAVE_FOLDER_NAME, value).apply() }
+
     var watermarkSettings: WatermarkSettings
         get() = WatermarkSettings(
             enabled = prefs.getBoolean(KEY_WM_ENABLED, false),
@@ -66,6 +74,8 @@ class AppPreferences(context: Context) {
         const val KEY_GRID_GOLDEN = "grid_golden_ratio"
         const val KEY_HORIZON_LEVELER = "horizon_leveler"
         const val KEY_GPS_TAG = "gps_location_tag"
+        const val KEY_SAVE_FOLDER_URI = "custom_save_folder_uri"
+        const val KEY_SAVE_FOLDER_NAME = "custom_save_folder_name"
         const val KEY_WM_ENABLED = "watermark_enabled"
         const val KEY_WM_TEXT = "watermark_text"
         const val KEY_WM_DATE = "watermark_include_date"

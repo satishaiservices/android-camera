@@ -1,6 +1,7 @@
 package `in`.satishyadav.chhayacam
 
 import androidx.camera.core.CameraSelector
+import `in`.satishyadav.chhayacam.camera.CameraEffectTargetPolicy
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CaptureFormat
@@ -10,14 +11,19 @@ import `in`.satishyadav.chhayacam.camera.FlashSetting
 import `in`.satishyadav.chhayacam.camera.HardwareCapabilityGate
 import `in`.satishyadav.chhayacam.camera.KelvinToRggb
 import `in`.satishyadav.chhayacam.camera.LensSwitchEvaluator
+import `in`.satishyadav.chhayacam.camera.MediaItem
+import `in`.satishyadav.chhayacam.camera.MediaPagerHelper
 import `in`.satishyadav.chhayacam.camera.OrientationHelper
 import `in`.satishyadav.chhayacam.camera.ProCapabilities
 import `in`.satishyadav.chhayacam.camera.ProControlTab
 import `in`.satishyadav.chhayacam.camera.ProSettings
 import `in`.satishyadav.chhayacam.camera.RawCapabilityGate
+import `in`.satishyadav.chhayacam.camera.SaveFolderPolicy
 import `in`.satishyadav.chhayacam.camera.SensorSize
 import `in`.satishyadav.chhayacam.camera.VideoProfileHelper
 import `in`.satishyadav.chhayacam.camera.VideoProfileOption
+import `in`.satishyadav.chhayacam.camera.VideoRecordingPhase
+import `in`.satishyadav.chhayacam.camera.VideoRecordingStateMachine
 import `in`.satishyadav.chhayacam.camera.WatermarkPlacement
 import `in`.satishyadav.chhayacam.camera.WatermarkSettings
 import `in`.satishyadav.chhayacam.camera.WhiteBalancePreset
@@ -278,6 +284,83 @@ class ChhayaCamDefaultsTest {
         val shade = KelvinToRggb.calculate(7500)
         assertTrue(tungsten.blue > tungsten.red)
         assertTrue(shade.red > shade.blue)
+    }
+
+    @Test
+    fun cameraEffectTargetBitmaskNeverUsesUnsupportedImageCapturePreviewPair() {
+        val photoJpeg = CameraEffectTargetPolicy.resolveTargets(isVideoMode = false, shouldApplyFilter = true, isRawCapture = false)
+        val photoRaw = CameraEffectTargetPolicy.resolveTargets(isVideoMode = false, shouldApplyFilter = true, isRawCapture = true)
+        val videoFiltered = CameraEffectTargetPolicy.resolveTargets(isVideoMode = true, shouldApplyFilter = true, isRawCapture = false)
+        val bypassed = CameraEffectTargetPolicy.resolveTargets(isVideoMode = false, shouldApplyFilter = false, isRawCapture = false)
+
+        assertTrue(CameraEffectTargetPolicy.isSupportedBitmask(photoJpeg))
+        assertTrue(CameraEffectTargetPolicy.isSupportedBitmask(photoRaw))
+        assertTrue(CameraEffectTargetPolicy.isSupportedBitmask(videoFiltered))
+        assertTrue(CameraEffectTargetPolicy.isSupportedBitmask(bypassed))
+
+        // Photo modes use PREVIEW only (filter baked onto JPEG bitmap on save), Video uses PREVIEW | VIDEO_CAPTURE
+        assertEquals(CameraEffectTargetPolicy.TARGET_PREVIEW, photoJpeg)
+        assertEquals(CameraEffectTargetPolicy.TARGET_PREVIEW, photoRaw)
+        assertEquals(CameraEffectTargetPolicy.TARGET_PREVIEW_AND_VIDEO, videoFiltered)
+        assertEquals(CameraEffectTargetPolicy.TARGET_NONE, bypassed)
+    }
+
+    @Test
+    fun videoRecordingStateMachineStrictlyTransitionsThroughFinalize() {
+        var phase = VideoRecordingPhase.IDLE
+        phase = VideoRecordingStateMachine.onStartRequested(phase)
+        assertEquals(VideoRecordingPhase.STARTING, phase)
+        phase = VideoRecordingStateMachine.onEventStart()
+        assertEquals(VideoRecordingPhase.RECORDING, phase)
+        phase = VideoRecordingStateMachine.onEventPause(phase)
+        assertEquals(VideoRecordingPhase.PAUSED, phase)
+        phase = VideoRecordingStateMachine.onEventResume(phase)
+        assertEquals(VideoRecordingPhase.RECORDING, phase)
+        // Stop request moves to STOPPING (never jumps straight to IDLE before Finalize)
+        phase = VideoRecordingStateMachine.onStopRequested(phase)
+        assertEquals(VideoRecordingPhase.STOPPING, phase)
+        phase = VideoRecordingStateMachine.onEventFinalize()
+        assertEquals(VideoRecordingPhase.IDLE, phase)
+    }
+
+    @Test
+    fun saveFolderPolicyDefaultsToDcimAndFallsBackCleanly() {
+        val defaultFolder = SaveFolderPolicy.resolve(null, null, hasPersistedPermission = false)
+        assertEquals("DCIM/ChhayaCam/", defaultFolder.displayPath)
+        assertFalse(defaultFolder.isCustom)
+
+        val customActive = SaveFolderPolicy.resolve(
+            customTreeUri = "content://com.android.externalstorage.documents/tree/primary%3APictures%2FMyCam",
+            customDisplayName = "Pictures/MyCam",
+            hasPersistedPermission = true
+        )
+        assertTrue(customActive.isCustom)
+        assertEquals("Pictures/MyCam", customActive.displayPath)
+
+        // Revoked permission falls back cleanly to DCIM/ChhayaCam/
+        val revoked = SaveFolderPolicy.resolve(
+            customTreeUri = "content://com.android.externalstorage.documents/tree/primary%3APictures%2FMyCam",
+            customDisplayName = "Pictures/MyCam",
+            hasPersistedPermission = false
+        )
+        assertFalse(revoked.isCustom)
+        assertEquals("DCIM/ChhayaCam/", revoked.displayPath)
+    }
+
+    @Test
+    fun mediaPagerOrdersNewestFirstAndDetectsVideos() {
+        val entries = listOf(
+            100L to "Chhaya_001.jpg",
+            300L to "Chhaya_003.jpg",
+            200L to "Chhaya_002.mp4"
+        )
+        assertEquals(
+            listOf("Chhaya_003.jpg", "Chhaya_002.mp4", "Chhaya_001.jpg"),
+            MediaPagerHelper.orderNewestFirst(entries)
+        )
+        assertTrue(MediaPagerHelper.isVideoFileName("Chhaya_002.mp4"))
+        assertTrue(MediaPagerHelper.isVideoFileName("clip", isVideoFlag = true))
+        assertFalse(MediaPagerHelper.isVideoFileName("Chhaya_003.jpg"))
     }
 
     @Test

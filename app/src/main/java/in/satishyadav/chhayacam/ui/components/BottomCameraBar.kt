@@ -44,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.asImageBitmap
@@ -56,6 +57,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import `in`.satishyadav.chhayacam.camera.CameraMode
+import `in`.satishyadav.chhayacam.camera.VideoRecordingPhase
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
 import `in`.satishyadav.chhayacam.ui.theme.CoffeePalette
 
@@ -66,6 +68,7 @@ fun BottomCameraBar(
     isBursting: Boolean,
     isRecording: Boolean,
     isRecordingPaused: Boolean,
+    recordingPhase: VideoRecordingPhase,
     isMicMuted: Boolean,
     lastThumbnail: Bitmap?,
     lastCaptureIsVideo: Boolean,
@@ -126,6 +129,7 @@ fun BottomCameraBar(
                 isCapturing = isCapturing,
                 isBursting = isBursting,
                 isRecording = isRecording,
+                isStopping = recordingPhase == VideoRecordingPhase.STOPPING,
                 onClick = onShutterClick,
                 onBurstStart = onBurstStart,
                 onBurstStop = onBurstStop
@@ -255,6 +259,7 @@ private fun ShutterButton(
     isCapturing: Boolean,
     isBursting: Boolean,
     isRecording: Boolean,
+    isStopping: Boolean,
     onClick: () -> Unit,
     onBurstStart: () -> Unit,
     onBurstStop: () -> Unit
@@ -294,10 +299,12 @@ private fun ShutterButton(
     Box(
         modifier = Modifier
             .size(76.dp)
+            .alpha(if (isStopping) 0.5f else 1f)
             .scale(scale)
             .clip(CircleShape)
             .border(3.dp, overlay.shutterOuterRing, CircleShape)
-            .pointerInput(isVideoMode) {
+            .pointerInput(isVideoMode, isStopping) {
+                if (isStopping) return@pointerInput
                 val longPressTimeout = viewConfiguration.longPressTimeoutMillis
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -325,6 +332,7 @@ private fun ShutterButton(
             }
             .semantics {
                 contentDescription = when {
+                    isStopping -> "Finalizing recording"
                     isRecording -> "Stop recording"
                     isVideoMode -> "Start recording"
                     else -> "Capture photo. Hold for burst shot."

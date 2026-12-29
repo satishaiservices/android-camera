@@ -14,14 +14,21 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Size
 import androidx.exifinterface.media.ExifInterface
+import `in`.satishyadav.chhayacam.camera.FilmFilter
+import `in`.satishyadav.chhayacam.camera.FilmFilterBitmapProcessor
 import `in`.satishyadav.chhayacam.camera.MediaExifMetadata
 import `in`.satishyadav.chhayacam.camera.MediaItem
+import `in`.satishyadav.chhayacam.camera.MediaPagerHelper
+import `in`.satishyadav.chhayacam.camera.SaveFolderPolicy
 import `in`.satishyadav.chhayacam.camera.WatermarkSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -34,10 +41,31 @@ data class LastMedia(
 )
 
 /**
- * Scoped-storage MediaStore + EXIF + offline Watermark/Document/Panorama helper (API 29+).
- * Requires zero storage permissions to create and read ChhayaCam's own media.
+ * Scoped-storage MediaStore + optional SAF custom folder + EXIF + film filter/watermark helper.
  */
 class MediaRepository(private val context: Context) {
+
+    fun hasPersistedTreePermission(treeUriString: String?): Boolean {
+        if (treeUriString.isNullOrBlank()) return false
+        return try {
+            val target = Uri.parse(treeUriString)
+            context.contentResolver.persistedUriPermissions.any { perm ->
+                perm.uri == target && perm.isReadPermission && perm.isWritePermission
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun resolveFolder(preferences: AppPreferences): SaveFolderPolicy.ResolvedFolder {
+        val uriStr = preferences.customSaveFolderUri
+        val hasPerm = hasPersistedTreePermission(uriStr)
+        return SaveFolderPolicy.resolve(
+            customTreeUri = uriStr,
+            customDisplayName = preferences.customSaveFolderName,
+            hasPersistedPermission = hasPerm
+        )
+    }
 
     fun createPhotoContentValues(suffix: String = ""): ContentValues {
         val name = "Chhaya_${timestamp()}$suffix"
@@ -66,11 +94,63 @@ class MediaRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Copies a newly captured MediaStore item into the user's selected SAF custom folder,
+     * returning the new document URI (or keeping original MediaStore URI on failure).
+     */
+    suspend fun moveToCustomFolderIfConfigured(
+        sourceUri: Uri,
+        mimeType: String,
+        extension: String,
+        preferences: AppPreferences
+    ): Uri = withContext(Dispatchers.IO) {
+        val folder = resolveFolder(preferences)
+        val treeUriString = folder.treeUriString ?: return@withContext sourceUri
+        try {
+            val treeUri = Uri.parse(treeUriString)
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val displayName = "Chhaya_${timestamp()}.$extension"
+            val destUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                mimeType,
+                displayName
+            ) ?: return@withContext sourceUri
+
+            val copied = context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                context.contentResolver.openOutputStream(destUri)?.use { output ->
+                    input.copyTo(output)
+                    true
+                } ?: false
+            } ?: false
+
+            if (copied) {
+                try {
+                    context.contentResolver.delete(sourceUri, null, null)
+                } catch (_: Exception) {
+                }
+                destUri
+            } else {
+                sourceUri
+            }
+        } catch (_: Exception) {
+            sourceUri
+        }
+    }
+
     suspend fun loadThumbnail(uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
         try {
             context.contentResolver.loadThumbnail(uri, Size(256, 256), null)
         } catch (_: Exception) {
-            null
+            try {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
@@ -103,28 +183,37 @@ class MediaRepository(private val context: Context) {
         }
     }
 
-    suspend fun loadLatestMedia(): LastMedia? = withContext(Dispatchers.IO) {
-        val all = loadAllRecentMedia()
+    suspend fun loadLatestMedia(preferences: AppPreferences? = null): LastMedia? = withContext(Dispatchers.IO) {
+        val all = loadAllRecentMedia(preferences = preferences, limit = 1)
         val chosen = all.firstOrNull() ?: return@withContext null
-        val thumb = try {
-            context.contentResolver.loadThumbnail(chosen.uri, Size(256, 256), null)
-        } catch (_: Exception) {
-            null
-        }
-        LastMedia(uri = chosen.uri, isVideo = chosen.isVideo, thumbnail = thumb)
+        val thumb = loadThumbnail(chosen.uri)
+        LastMedia(uri = chosen.uri, isVideo = MediaPagerHelper.isVideoItem(chosen), thumbnail = thumb)
     }
 
-    suspend fun loadAllRecentMedia(limit: Int = 60): List<MediaItem> = withContext(Dispatchers.IO) {
-        val photos = queryAll(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, PHOTOS_RELATIVE_PATH, false)
-        val videos = queryAll(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, VIDEOS_RELATIVE_PATH, true)
-        (photos + videos)
-            .sortedByDescending { it.dateAddedSec }
+    suspend fun loadAllRecentMedia(
+        preferences: AppPreferences? = null,
+        limit: Int = 120
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val photos = queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, PHOTOS_RELATIVE_PATH, false)
+        val videos = queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, VIDEOS_RELATIVE_PATH, true)
+        val customItems = if (preferences != null) {
+            val resolved = resolveFolder(preferences)
+            resolved.treeUriString?.let { queryCustomTreeFolder(it) }.orEmpty()
+        } else {
+            emptyList()
+        }
+
+        MediaPagerHelper.sortNewestFirst((photos + videos + customItems).distinctBy { it.uri })
             .take(limit)
     }
 
     suspend fun deleteMedia(uri: Uri): Boolean = withContext(Dispatchers.IO) {
         try {
-            context.contentResolver.delete(uri, null, null) > 0
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                DocumentsContract.deleteDocument(context.contentResolver, uri)
+            } else {
+                context.contentResolver.delete(uri, null, null) > 0
+            }
         } catch (_: Exception) {
             false
         }
@@ -140,7 +229,7 @@ class MediaRepository(private val context: Context) {
             .format(Date(item.dateAddedSec * 1000L))
         var locationStr: String? = null
 
-        if (!item.isVideo) {
+        if (!MediaPagerHelper.isVideoItem(item)) {
             try {
                 context.contentResolver.openInputStream(item.uri)?.use { stream ->
                     val exif = ExifInterface(stream)
@@ -194,8 +283,27 @@ class MediaRepository(private val context: Context) {
     }
 
     /**
+     * Applies any selected FilmFilter directly to the saved JPEG photo (100% quality),
+     * avoiding the unsupported CameraX PREVIEW | IMAGE_CAPTURE CameraEffect target.
+     */
+    suspend fun applyFilmFilterToJpeg(uri: Uri, filter: FilmFilter) = withContext(Dispatchers.IO) {
+        if (filter == FilmFilter.ORIGINAL) return@withContext
+        try {
+            val bitmap = loadFullBitmap(uri, maxDim = 4096) ?: return@withContext
+            val filtered = FilmFilterBitmapProcessor.apply(bitmap, filter)
+            if (filtered !== bitmap) bitmap.recycle()
+
+            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                filtered.compress(Bitmap.CompressFormat.JPEG, 100, out)
+            }
+            filtered.recycle()
+        } catch (_: Exception) {
+            // Never lose the original photo on post-process errors.
+        }
+    }
+
+    /**
      * Stamps custom watermark text cleanly into the BOTTOM-LEFT corner of a saved JPEG photo.
-     * Leaves RAW/DNG files untouched by design.
      */
     suspend fun applyBottomLeftWatermark(
         uri: Uri,
@@ -208,20 +316,7 @@ class MediaRepository(private val context: Context) {
         if (stamp.isBlank()) return@withContext
 
         try {
-            val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream)
-            } ?: return@withContext
-
-            val rotation = readExifRotationDegrees(uri)
-            val oriented = if (rotation != 0f) {
-                val matrix = Matrix().apply { postRotate(rotation) }
-                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
-                    if (it !== bitmap) bitmap.recycle()
-                }
-            } else {
-                bitmap
-            }
-
+            val oriented = loadFullBitmap(uri, maxDim = 4096) ?: return@withContext
             val mutable = oriented.copy(Bitmap.Config.ARGB_8888, true)
             if (oriented !== mutable) oriented.recycle()
 
@@ -235,7 +330,7 @@ class MediaRepository(private val context: Context) {
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
             }
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(230, 245, 239, 230) // Soft Latte Cream
+                color = Color.argb(230, 245, 239, 230)
                 textSize = baseSize
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
             }
@@ -250,13 +345,9 @@ class MediaRepository(private val context: Context) {
             }
             mutable.recycle()
         } catch (_: Exception) {
-            // Never delete or corrupt the original photo on watermark failure.
         }
     }
 
-    /**
-     * Applies a crisp high-contrast monochrome enhancement for offline Document Scanner mode.
-     */
     suspend fun enhanceDocumentPhoto(uri: Uri) = withContext(Dispatchers.IO) {
         try {
             val bitmap = loadFullBitmap(uri, maxDim = 2400) ?: return@withContext
@@ -265,15 +356,16 @@ class MediaRepository(private val context: Context) {
             val bw = ColorMatrix().apply { setSaturation(0f) }
             val contrast = 1.45f
             val shift = (-0.5f * contrast + 0.5f) * 255f
-            val cm = ColorMatrix(
-                floatArrayOf(
-                    contrast, 0f, 0f, 0f, shift,
-                    0f, contrast, 0f, 0f, shift,
-                    0f, 0f, contrast, 0f, shift,
-                    0f, 0f, 0f, 1f, 0f
+            bw.postConcat(
+                ColorMatrix(
+                    floatArrayOf(
+                        contrast, 0f, 0f, 0f, shift,
+                        0f, contrast, 0f, 0f, shift,
+                        0f, 0f, contrast, 0f, shift,
+                        0f, 0f, 0f, 1f, 0f
+                    )
                 )
             )
-            bw.postConcat(cm)
             val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(bw) }
             canvas.drawBitmap(bitmap, 0f, 0f, paint)
             bitmap.recycle()
@@ -286,9 +378,6 @@ class MediaRepository(private val context: Context) {
         }
     }
 
-    /**
-     * Stitches multiple captured frames into a clean horizontal panorama saved to DCIM/ChhayaCam/.
-     */
     suspend fun savePanoramaStrip(frameUris: List<Uri>): Uri? = withContext(Dispatchers.IO) {
         if (frameUris.size < 2) return@withContext frameUris.firstOrNull()
         val bitmaps = frameUris.mapNotNull { loadFullBitmap(it, maxDim = 1080) }
@@ -310,10 +399,9 @@ class MediaRepository(private val context: Context) {
         val result = Bitmap.createBitmap(totalWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
         var drawX = 0f
-        scaled.forEachIndexed { idx, bmp ->
+        scaled.forEach { bmp ->
             canvas.drawBitmap(bmp, drawX, 0f, null)
-            drawX += if (idx == 0) bmp.width * (1f - overlapFraction)
-            else bmp.width * (1f - overlapFraction)
+            drawX += bmp.width * (1f - overlapFraction)
             bmp.recycle()
         }
 
@@ -342,7 +430,49 @@ class MediaRepository(private val context: Context) {
         0f
     }
 
-    private fun queryAll(collection: Uri, relativePath: String, isVideo: Boolean): List<MediaItem> {
+    private fun queryCustomTreeFolder(treeUriString: String): List<MediaItem> {
+        val items = mutableListOf<MediaItem>()
+        try {
+            val treeUri = Uri.parse(treeUriString)
+            val parentId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val modCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val sizeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+                while (cursor.moveToNext()) {
+                    val mime = cursor.getString(mimeCol) ?: continue
+                    val isImage = mime.startsWith("image/")
+                    val isVideo = mime.startsWith("video/")
+                    if (!isImage && !isVideo) continue
+                    val docId = cursor.getString(idCol)
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    items.add(
+                        MediaItem(
+                            uri = docUri,
+                            isVideo = isVideo,
+                            displayName = cursor.getString(nameCol) ?: "ChhayaMedia",
+                            dateAddedSec = cursor.getLong(modCol) / 1000L,
+                            sizeBytes = cursor.getLong(sizeCol)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return items
+    }
+
+    private fun queryMediaStore(collection: Uri, relativePath: String, isVideo: Boolean): List<MediaItem> {
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,

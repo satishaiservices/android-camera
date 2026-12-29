@@ -58,7 +58,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val panoramaFrameUris = mutableListOf<Uri>()
 
     init {
+        refreshSaveFolderState()
         refreshLatestMedia()
+    }
+
+    private fun refreshSaveFolderState() {
+        val resolved = mediaRepository.resolveFolder(preferences)
+        _uiState.update {
+            it.copy(
+                saveFolderDisplayPath = resolved.displayPath,
+                isCustomSaveFolder = resolved.isCustom
+            )
+        }
+    }
+
+    fun setCustomSaveFolder(treeUriString: String, displayName: String) {
+        preferences.customSaveFolderUri = treeUriString
+        preferences.customSaveFolderName = displayName
+        refreshSaveFolderState()
+        refreshLatestMedia()
+        showStatusMessage("Save folder: $displayName")
+    }
+
+    fun resetSaveFolderToDefault() {
+        preferences.customSaveFolderUri = null
+        preferences.customSaveFolderName = null
+        refreshSaveFolderState()
+        refreshLatestMedia()
+        showStatusMessage("Save folder reset to ${SaveFolderPolicy.DEFAULT_DISPLAY_PATH}")
     }
 
     fun bindCamera(lifecycleOwner: LifecycleOwner) {
@@ -205,7 +232,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (savedUri != null) {
                     _uiState.update { it.copy(timeLapseFrameCount = count) }
-                    onMediaCaptured(savedUri, isVideo = false, applyWatermark = false)
+                    onMediaCaptured(savedUri, isVideo = false)
                 }
                 delay(_uiState.value.timeLapseIntervalSec * 1000L)
             }
@@ -229,9 +256,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             location = getLocationIfEnabled(),
             burstSuffix = "_PF${panoramaFrameUris.size + 1}",
             onSaved = { uri ->
-                panoramaFrameUris.add(uri)
-                _uiState.update { it.copy(panoramaFrameCount = panoramaFrameUris.size) }
-                showStatusMessage("Frame ${panoramaFrameUris.size} captured — pan right or tap Stitch")
+                viewModelScope.launch {
+                    panoramaFrameUris.add(uri)
+                    val thumb = mediaRepository.loadThumbnail(uri)
+                    val nextThumbs = if (thumb != null) {
+                        (_uiState.value.panoramaThumbnails + thumb).takeLast(6)
+                    } else {
+                        _uiState.value.panoramaThumbnails
+                    }
+                    _uiState.update {
+                        it.copy(
+                            panoramaFrameCount = panoramaFrameUris.size,
+                            panoramaThumbnails = nextThumbs
+                        )
+                    }
+                }
             },
             onError = { showStatusMessage(it) }
         )
@@ -247,10 +286,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showStatusMessage("Stitching panorama…")
             val stitched = mediaRepository.savePanoramaStrip(frames)
             panoramaFrameUris.clear()
-            _uiState.update { it.copy(panoramaFrameCount = 0) }
+            _uiState.update {
+                it.copy(
+                    panoramaFrameCount = 0,
+                    panoramaThumbnails = emptyList()
+                )
+            }
             if (stitched != null) {
-                onMediaCaptured(stitched, isVideo = false, applyWatermark = true)
-                showStatusMessage("Panorama saved to DCIM/ChhayaCam")
+                val finalUri = finalizeSavedPhoto(stitched, isRaw = false, isDocScan = false)
+                onMediaCaptured(finalUri, isVideo = false)
+                showStatusMessage("Saved to ${_uiState.value.saveFolderDisplayPath}")
             } else {
                 showStatusMessage("Could not stitch panorama")
             }
@@ -259,8 +304,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun clearPanoramaFrames() {
         panoramaFrameUris.clear()
-        if (_uiState.value.panoramaFrameCount > 0) {
-            _uiState.update { it.copy(panoramaFrameCount = 0) }
+        if (_uiState.value.panoramaFrameCount > 0 || _uiState.value.panoramaThumbnails.isNotEmpty()) {
+            _uiState.update { it.copy(panoramaFrameCount = 0, panoramaThumbnails = emptyList()) }
         }
     }
 
@@ -397,7 +442,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openMediaViewer() {
         viewModelScope.launch {
-            val all = mediaRepository.loadAllRecentMedia()
+            val all = mediaRepository.loadAllRecentMedia(preferences = preferences)
             if (all.isNotEmpty()) {
                 _uiState.update {
                     it.copy(
@@ -418,7 +463,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val deleted = mediaRepository.deleteMedia(item.uri)
             if (deleted) {
-                val updatedList = mediaRepository.loadAllRecentMedia()
+                val updatedList = mediaRepository.loadAllRecentMedia(preferences = preferences)
                 _uiState.update {
                     it.copy(
                         recentMedia = updatedList,
@@ -539,8 +584,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         _uiState.update { it.copy(isCapturing = true) }
         val isDocScan = state.activeExtraMode == ExtraMode.DOCUMENT_SCANNER
-        val shouldWatermark = state.watermarkSettings.enabled &&
-            !(state.activeMode == CameraMode.PRO && state.captureFormat != CaptureFormat.JPEG)
+        val isRaw = state.activeMode == CameraMode.PRO && state.captureFormat != CaptureFormat.JPEG
 
         cameraController.takePhoto(
             lensFacing = state.lensFacing,
@@ -549,21 +593,40 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             location = getLocationIfEnabled(),
             onSaved = { uri ->
                 viewModelScope.launch {
-                    if (isDocScan) {
-                        mediaRepository.enhanceDocumentPhoto(uri)
-                    }
-                    if (shouldWatermark) {
-                        mediaRepository.applyBottomLeftWatermark(uri, state.watermarkSettings)
-                    }
+                    val finalUri = finalizeSavedPhoto(uri, isRaw = isRaw, isDocScan = isDocScan)
                     _uiState.update { it.copy(isCapturing = false) }
-                    onMediaCaptured(uri, isVideo = false, applyWatermark = false)
-                    if (isDocScan) showStatusMessage("Document scan saved")
+                    onMediaCaptured(finalUri, isVideo = false)
+                    showStatusMessage("Saved to ${_uiState.value.saveFolderDisplayPath}")
                 }
             },
             onError = { message ->
                 _uiState.update { it.copy(isCapturing = false) }
                 showStatusMessage(message)
             }
+        )
+    }
+
+    private suspend fun finalizeSavedPhoto(
+        sourceUri: Uri,
+        isRaw: Boolean,
+        isDocScan: Boolean
+    ): Uri {
+        val state = _uiState.value
+        if (!isRaw) {
+            if (isDocScan) {
+                mediaRepository.enhanceDocumentPhoto(sourceUri)
+            } else if (state.activeFilter != FilmFilter.ORIGINAL) {
+                mediaRepository.applyFilmFilterToJpeg(sourceUri, state.activeFilter)
+            }
+            if (state.watermarkSettings.enabled) {
+                mediaRepository.applyBottomLeftWatermark(sourceUri, state.watermarkSettings)
+            }
+        }
+        return mediaRepository.moveToCustomFolderIfConfigured(
+            sourceUri = sourceUri,
+            mimeType = if (isRaw) "image/x-adobe-dng" else "image/jpeg",
+            extension = if (isRaw) "dng" else "jpg",
+            preferences = preferences
         )
     }
 
@@ -591,7 +654,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (savedUri != null) {
                     _uiState.update { it.copy(burstCount = shotIndex) }
-                    onMediaCaptured(savedUri, isVideo = false, applyWatermark = false)
+                    onMediaCaptured(savedUri, isVideo = false)
                 } else {
                     break
                 }
@@ -611,7 +674,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startRecording(withAudio: Boolean) {
         val state = _uiState.value
-        if (state.isRecording) return
+        if (state.recordingPhase != VideoRecordingPhase.IDLE) return
+
+        _uiState.update {
+            it.copy(recordingPhase = VideoRecordingStateMachine.onStartRequested(it.recordingPhase))
+        }
 
         cameraController.startVideoRecording(
             withAudio = withAudio,
@@ -620,6 +687,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             onStarted = {
                 _uiState.update {
                     it.copy(
+                        recordingPhase = VideoRecordingStateMachine.onEventStart(),
                         isRecording = true,
                         isRecordingPaused = false,
                         recordingSeconds = 0L
@@ -627,19 +695,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 startTimer()
             },
-            onPaused = { _uiState.update { it.copy(isRecordingPaused = true) } },
-            onResumed = { _uiState.update { it.copy(isRecordingPaused = false) } },
+            onPaused = {
+                _uiState.update {
+                    it.copy(
+                        recordingPhase = VideoRecordingStateMachine.onEventPause(it.recordingPhase),
+                        isRecordingPaused = true
+                    )
+                }
+            },
+            onResumed = {
+                _uiState.update {
+                    it.copy(
+                        recordingPhase = VideoRecordingStateMachine.onEventResume(it.recordingPhase),
+                        isRecordingPaused = false
+                    )
+                }
+            },
             onFinalized = { uri, error ->
                 stopTimer()
                 _uiState.update {
                     it.copy(
+                        recordingPhase = VideoRecordingStateMachine.onEventFinalize(),
                         isRecording = false,
                         isRecordingPaused = false,
                         recordingSeconds = 0L
                     )
                 }
                 if (uri != null) {
-                    onMediaCaptured(uri, isVideo = true, applyWatermark = false)
+                    viewModelScope.launch {
+                        val finalUri = mediaRepository.moveToCustomFolderIfConfigured(
+                            sourceUri = uri,
+                            mimeType = "video/mp4",
+                            extension = "mp4",
+                            preferences = preferences
+                        )
+                        onMediaCaptured(finalUri, isVideo = true)
+                        showStatusMessage("Saved to ${_uiState.value.saveFolderDisplayPath}")
+                    }
                 } else if (error != null) {
                     showStatusMessage(error)
                 }
@@ -649,7 +741,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePauseResumeRecording() {
         val state = _uiState.value
-        if (!state.isRecording) return
+        if (state.recordingPhase != VideoRecordingPhase.RECORDING &&
+            state.recordingPhase != VideoRecordingPhase.PAUSED
+        ) return
         if (state.isRecordingPaused) {
             cameraController.resumeVideoRecording()
         } else {
@@ -666,7 +760,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopRecording() {
+        val phase = _uiState.value.recordingPhase
+        if (phase == VideoRecordingPhase.IDLE || phase == VideoRecordingPhase.STOPPING) return
+        _uiState.update {
+            it.copy(recordingPhase = VideoRecordingStateMachine.onStopRequested(phase))
+        }
         cameraController.stopVideoRecording()
+    }
+
+    fun stopRecordingIfActive() {
+        if (cameraController.isRecordingActive() ||
+            _uiState.value.recordingPhase == VideoRecordingPhase.RECORDING ||
+            _uiState.value.recordingPhase == VideoRecordingPhase.PAUSED ||
+            _uiState.value.recordingPhase == VideoRecordingPhase.STARTING
+        ) {
+            stopRecording()
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -681,11 +790,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun onMediaCaptured(uri: Uri, isVideo: Boolean, applyWatermark: Boolean) {
+    private fun onMediaCaptured(uri: Uri, isVideo: Boolean) {
         viewModelScope.launch {
-            if (applyWatermark && !isVideo && _uiState.value.watermarkSettings.enabled) {
-                mediaRepository.applyBottomLeftWatermark(uri, _uiState.value.watermarkSettings)
-            }
             val thumbnail = mediaRepository.loadThumbnail(uri)
             _uiState.update {
                 it.copy(
@@ -699,7 +805,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshLatestMedia() {
         viewModelScope.launch {
-            val latest = mediaRepository.loadLatestMedia()
+            val latest = mediaRepository.loadLatestMedia(preferences = preferences)
             _uiState.update {
                 it.copy(
                     lastCaptureUri = latest?.uri,

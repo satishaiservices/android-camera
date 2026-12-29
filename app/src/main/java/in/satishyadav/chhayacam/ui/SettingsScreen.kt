@@ -76,6 +76,8 @@ fun SettingsScreen(
     onToggleMirrorFront: () -> Unit,
     onToggleShutterSound: () -> Unit,
     onRequestGpsToggle: (Boolean) -> Unit,
+    onChangeSaveFolder: () -> Unit,
+    onResetSaveFolder: () -> Unit,
     onUpdateWatermark: ((WatermarkSettings) -> WatermarkSettings) -> Unit
 ) {
     val overlay = ChhayaTheme.overlay
@@ -279,11 +281,12 @@ fun SettingsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .clickable(onClick = onChangeSaveFolder)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
                             text = "Save Folder",
                             style = MaterialTheme.typography.bodyMedium,
@@ -291,16 +294,34 @@ fun SettingsScreen(
                             color = overlay.onSurface
                         )
                         Text(
-                            text = "DCIM/ChhayaCam/ (scoped MediaStore)",
+                            text = uiState.saveFolderDisplayPath,
                             style = MaterialTheme.typography.bodySmall,
                             color = overlay.onSurfaceMuted
                         )
                     }
                     Text(
-                        text = "Offline",
+                        text = "Change",
                         style = MaterialTheme.typography.labelSmall,
-                        color = overlay.onSurfaceMuted
+                        fontWeight = FontWeight.SemiBold,
+                        color = overlay.onSurface,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, overlay.controlBorder, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
                     )
+                }
+                if (uiState.isCustomSaveFolder) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                    ) {
+                        CompactSettingChip(
+                            label = "Reset to DCIM/ChhayaCam/",
+                            selected = false,
+                            onClick = onResetSaveFolder
+                        )
+                    }
                 }
                 HorizontalDivider(color = overlay.controlBorder, modifier = Modifier.padding(horizontal = 14.dp))
                 SettingsSwitchItem(
