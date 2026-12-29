@@ -1,7 +1,11 @@
 package `in`.satishyadav.chhayacam.camera
 
+import android.annotation.SuppressLint
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
+import android.location.Location
+import android.location.LocationManager
 import android.net.Uri
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.SurfaceRequest
@@ -24,18 +28,24 @@ import kotlin.coroutines.resume
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val preferences = AppPreferences(application)
-    private val mediaRepository = MediaRepository(application)
+    val mediaRepository = MediaRepository(application)
     val cameraController = CameraController(application, mediaRepository)
 
     val surfaceRequest: StateFlow<SurfaceRequest?> = cameraController.surfaceRequest
     val histogramData: StateFlow<HistogramData?> = cameraController.histogramData
     val focusPeakingBitmap: StateFlow<Bitmap?> = cameraController.focusPeakingBitmap
+    val qrCodeResult: StateFlow<String?> = cameraController.qrCodeResult
 
     private val _uiState = MutableStateFlow(
         CameraUiState(
             mirrorFrontCamera = preferences.mirrorFrontCamera,
             shutterSoundEnabled = preferences.shutterSoundEnabled,
-            volumeKeyShutterEnabled = preferences.volumeKeyShutterEnabled
+            volumeKeyShutterEnabled = preferences.volumeKeyShutterEnabled,
+            gridRuleOfThirdsEnabled = preferences.gridRuleOfThirdsEnabled,
+            gridGoldenRatioEnabled = preferences.gridGoldenRatioEnabled,
+            horizonLevelerEnabled = preferences.horizonLevelerEnabled,
+            gpsLocationTagEnabled = preferences.gpsLocationTagEnabled,
+            watermarkSettings = preferences.watermarkSettings
         )
     )
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -44,6 +54,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var messageJob: Job? = null
     private var focusClearJob: Job? = null
     private var burstJob: Job? = null
+    private var timeLapseJob: Job? = null
+    private val panoramaFrameUris = mutableListOf<Uri>()
 
     init {
         refreshLatestMedia()
@@ -54,6 +66,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val analysisNeeded = snapshot.activeMode == CameraMode.PRO &&
             (snapshot.histogramEnabled || snapshot.focusPeakingEnabled)
         cameraController.setAnalysisFlags(snapshot.histogramEnabled, snapshot.focusPeakingEnabled)
+        cameraController.setQrScanEnabled(snapshot.activeExtraMode == ExtraMode.QR_SCANNER)
 
         viewModelScope.launch {
             try {
@@ -68,6 +81,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     flashSetting = snapshot.flashSetting,
                     videoTorchEnabled = snapshot.videoTorchEnabled,
                     activeFilter = snapshot.activeFilter,
+                    activeExtraMode = snapshot.activeExtraMode,
                     enableAnalysis = analysisNeeded
                 )
                 _uiState.update { current ->
@@ -116,20 +130,144 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectMode(mode: CameraMode) {
         stopBurstShot()
+        stopTimeLapse()
+        clearPanoramaFrames()
         if (_uiState.value.isRecording) {
             stopRecording()
         }
         _uiState.update {
             it.copy(
                 activeMode = mode,
+                activeExtraMode = null,
                 extensionFallbackMessage = null,
                 showFilterTray = false
             )
         }
     }
 
+    fun selectExtraMode(mode: ExtraMode) {
+        if (mode !in _uiState.value.proCapabilities.availableExtraModes) return
+        stopBurstShot()
+        stopTimeLapse()
+        clearPanoramaFrames()
+        cameraController.clearQrCodeResult()
+        _uiState.update {
+            it.copy(
+                activeExtraMode = mode,
+                activeMode = if (mode == ExtraMode.SLOW_MOTION) CameraMode.VIDEO else CameraMode.PHOTO,
+                showSettingsScreen = false,
+                showFilterTray = false
+            )
+        }
+    }
+
+    fun exitExtraMode() {
+        stopTimeLapse()
+        clearPanoramaFrames()
+        cameraController.clearQrCodeResult()
+        _uiState.update { it.copy(activeExtraMode = null) }
+    }
+
+    fun clearQrScanResult() {
+        cameraController.clearQrCodeResult()
+    }
+
+    fun setTimeLapseInterval(seconds: Int) {
+        _uiState.update { it.copy(timeLapseIntervalSec = seconds) }
+    }
+
+    fun toggleTimeLapse() {
+        if (_uiState.value.isTimeLapseRunning) {
+            stopTimeLapse()
+        } else {
+            startTimeLapse()
+        }
+    }
+
+    private fun startTimeLapse() {
+        timeLapseJob?.cancel()
+        _uiState.update { it.copy(isTimeLapseRunning = true, timeLapseFrameCount = 0) }
+        timeLapseJob = viewModelScope.launch {
+            var count = 0
+            while (_uiState.value.isTimeLapseRunning) {
+                count += 1
+                val snap = _uiState.value
+                val savedUri = suspendCancellableCoroutine<Uri?> { cont ->
+                    cameraController.takePhoto(
+                        lensFacing = snap.lensFacing,
+                        mirrorFrontCamera = snap.mirrorFrontCamera,
+                        playSound = false,
+                        location = getLocationIfEnabled(),
+                        burstSuffix = "_TL${count.toString().padStart(3, '0')}",
+                        onSaved = { uri -> if (cont.isActive) cont.resume(uri) },
+                        onError = { if (cont.isActive) cont.resume(null) }
+                    )
+                }
+                if (savedUri != null) {
+                    _uiState.update { it.copy(timeLapseFrameCount = count) }
+                    onMediaCaptured(savedUri, isVideo = false, applyWatermark = false)
+                }
+                delay(_uiState.value.timeLapseIntervalSec * 1000L)
+            }
+        }
+    }
+
+    private fun stopTimeLapse() {
+        timeLapseJob?.cancel()
+        timeLapseJob = null
+        if (_uiState.value.isTimeLapseRunning) {
+            _uiState.update { it.copy(isTimeLapseRunning = false, timeLapseFrameCount = 0) }
+        }
+    }
+
+    fun capturePanoramaFrame() {
+        val snap = _uiState.value
+        cameraController.takePhoto(
+            lensFacing = snap.lensFacing,
+            mirrorFrontCamera = snap.mirrorFrontCamera,
+            playSound = snap.shutterSoundEnabled,
+            location = getLocationIfEnabled(),
+            burstSuffix = "_PF${panoramaFrameUris.size + 1}",
+            onSaved = { uri ->
+                panoramaFrameUris.add(uri)
+                _uiState.update { it.copy(panoramaFrameCount = panoramaFrameUris.size) }
+                showStatusMessage("Frame ${panoramaFrameUris.size} captured — pan right or tap Stitch")
+            },
+            onError = { showStatusMessage(it) }
+        )
+    }
+
+    fun finishPanoramaStitch() {
+        val frames = panoramaFrameUris.toList()
+        if (frames.size < 2) {
+            showStatusMessage("Capture at least 2 frames to stitch")
+            return
+        }
+        viewModelScope.launch {
+            showStatusMessage("Stitching panorama…")
+            val stitched = mediaRepository.savePanoramaStrip(frames)
+            panoramaFrameUris.clear()
+            _uiState.update { it.copy(panoramaFrameCount = 0) }
+            if (stitched != null) {
+                onMediaCaptured(stitched, isVideo = false, applyWatermark = true)
+                showStatusMessage("Panorama saved to DCIM/ChhayaCam")
+            } else {
+                showStatusMessage("Could not stitch panorama")
+            }
+        }
+    }
+
+    private fun clearPanoramaFrames() {
+        panoramaFrameUris.clear()
+        if (_uiState.value.panoramaFrameCount > 0) {
+            _uiState.update { it.copy(panoramaFrameCount = 0) }
+        }
+    }
+
     fun toggleLensFacing() {
         stopBurstShot()
+        stopTimeLapse()
+        clearPanoramaFrames()
         if (_uiState.value.isRecording) {
             stopRecording()
         }
@@ -150,6 +288,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(deviceOrientationDegrees = snapped) }
             cameraController.updateDeviceOrientation(snapped)
         }
+    }
+
+    fun updateHorizonTilt(degrees: Float) {
+        _uiState.update { it.copy(horizonTiltDegrees = degrees) }
     }
 
     fun selectPhotoResolution(size: SensorSize) {
@@ -221,7 +363,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 showFilterTray = !it.showFilterTray,
-                showSettingsMenu = false
+                showSettingsScreen = false
             )
         }
     }
@@ -231,26 +373,60 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectFilter(filter: FilmFilter) {
-        // Immediate GPU uniform switch when shader effect is already bound.
         cameraController.setActiveFilter(filter)
         _uiState.update { it.copy(activeFilter = filter) }
     }
 
-    fun setSettingsMenuExpanded(expanded: Boolean) {
+    fun setSettingsScreenVisible(visible: Boolean) {
         _uiState.update {
             it.copy(
-                showSettingsMenu = expanded,
-                showFilterTray = if (expanded) false else it.showFilterTray
+                showSettingsScreen = visible,
+                showFilterTray = if (visible) false else it.showFilterTray
             )
         }
     }
 
-    fun setAboutDialogVisible(visible: Boolean) {
+    fun setAboutScreenVisible(visible: Boolean) {
         _uiState.update {
             it.copy(
-                showAboutDialog = visible,
-                showSettingsMenu = false
+                showAboutScreen = visible,
+                showSettingsScreen = if (visible) false else it.showSettingsScreen
             )
+        }
+    }
+
+    fun openMediaViewer() {
+        viewModelScope.launch {
+            val all = mediaRepository.loadAllRecentMedia()
+            if (all.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        recentMedia = all,
+                        showMediaViewer = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeMediaViewer() {
+        _uiState.update { it.copy(showMediaViewer = false) }
+        refreshLatestMedia()
+    }
+
+    fun deleteMediaItem(item: MediaItem) {
+        viewModelScope.launch {
+            val deleted = mediaRepository.deleteMedia(item.uri)
+            if (deleted) {
+                val updatedList = mediaRepository.loadAllRecentMedia()
+                _uiState.update {
+                    it.copy(
+                        recentMedia = updatedList,
+                        showMediaViewer = updatedList.isNotEmpty()
+                    )
+                }
+                refreshLatestMedia()
+            }
         }
     }
 
@@ -270,6 +446,35 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.volumeKeyShutterEnabled
         preferences.volumeKeyShutterEnabled = next
         _uiState.update { it.copy(volumeKeyShutterEnabled = next) }
+    }
+
+    fun toggleGridRuleOfThirds() {
+        val next = !_uiState.value.gridRuleOfThirdsEnabled
+        preferences.gridRuleOfThirdsEnabled = next
+        _uiState.update { it.copy(gridRuleOfThirdsEnabled = next) }
+    }
+
+    fun toggleGridGoldenRatio() {
+        val next = !_uiState.value.gridGoldenRatioEnabled
+        preferences.gridGoldenRatioEnabled = next
+        _uiState.update { it.copy(gridGoldenRatioEnabled = next) }
+    }
+
+    fun toggleHorizonLeveler() {
+        val next = !_uiState.value.horizonLevelerEnabled
+        preferences.horizonLevelerEnabled = next
+        _uiState.update { it.copy(horizonLevelerEnabled = next) }
+    }
+
+    fun setGpsLocationTagEnabled(enabled: Boolean) {
+        preferences.gpsLocationTagEnabled = enabled
+        _uiState.update { it.copy(gpsLocationTagEnabled = enabled) }
+    }
+
+    fun updateWatermarkSettings(transform: (WatermarkSettings) -> WatermarkSettings) {
+        val updated = transform(_uiState.value.watermarkSettings)
+        preferences.watermarkSettings = updated
+        _uiState.update { it.copy(watermarkSettings = updated) }
     }
 
     fun updateProSettings(transform: (ProSettings) -> ProSettings) {
@@ -317,15 +522,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun capturePhoto() {
         val state = _uiState.value
         if (state.isCapturing || state.isBursting) return
+
+        when (state.activeExtraMode) {
+            ExtraMode.PANORAMA -> {
+                capturePanoramaFrame()
+                return
+            }
+
+            ExtraMode.TIME_LAPSE -> {
+                toggleTimeLapse()
+                return
+            }
+
+            else -> Unit
+        }
+
         _uiState.update { it.copy(isCapturing = true) }
+        val isDocScan = state.activeExtraMode == ExtraMode.DOCUMENT_SCANNER
+        val shouldWatermark = state.watermarkSettings.enabled &&
+            !(state.activeMode == CameraMode.PRO && state.captureFormat != CaptureFormat.JPEG)
 
         cameraController.takePhoto(
             lensFacing = state.lensFacing,
             mirrorFrontCamera = state.mirrorFrontCamera,
             playSound = state.shutterSoundEnabled,
+            location = getLocationIfEnabled(),
             onSaved = { uri ->
-                _uiState.update { it.copy(isCapturing = false) }
-                onMediaCaptured(uri, isVideo = false)
+                viewModelScope.launch {
+                    if (isDocScan) {
+                        mediaRepository.enhanceDocumentPhoto(uri)
+                    }
+                    if (shouldWatermark) {
+                        mediaRepository.applyBottomLeftWatermark(uri, state.watermarkSettings)
+                    }
+                    _uiState.update { it.copy(isCapturing = false) }
+                    onMediaCaptured(uri, isVideo = false, applyWatermark = false)
+                    if (isDocScan) showStatusMessage("Document scan saved")
+                }
             },
             onError = { message ->
                 _uiState.update { it.copy(isCapturing = false) }
@@ -336,7 +569,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startBurstShot() {
         val state = _uiState.value
-        if (state.activeMode == CameraMode.VIDEO || state.isBursting) return
+        if (state.activeMode == CameraMode.VIDEO || state.isBursting || state.activeExtraMode != null) return
         burstJob?.cancel()
         _uiState.update { it.copy(isBursting = true, burstCount = 0) }
 
@@ -350,6 +583,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         lensFacing = snap.lensFacing,
                         mirrorFrontCamera = snap.mirrorFrontCamera,
                         playSound = false,
+                        location = getLocationIfEnabled(),
                         burstSuffix = "_B${shotIndex.toString().padStart(2, '0')}",
                         onSaved = { uri -> if (cont.isActive) cont.resume(uri) },
                         onError = { if (cont.isActive) cont.resume(null) }
@@ -357,7 +591,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (savedUri != null) {
                     _uiState.update { it.copy(burstCount = shotIndex) }
-                    onMediaCaptured(savedUri, isVideo = false)
+                    onMediaCaptured(savedUri, isVideo = false, applyWatermark = false)
                 } else {
                     break
                 }
@@ -393,12 +627,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 startTimer()
             },
-            onPaused = {
-                _uiState.update { it.copy(isRecordingPaused = true) }
-            },
-            onResumed = {
-                _uiState.update { it.copy(isRecordingPaused = false) }
-            },
+            onPaused = { _uiState.update { it.copy(isRecordingPaused = true) } },
+            onResumed = { _uiState.update { it.copy(isRecordingPaused = false) } },
             onFinalized = { uri, error ->
                 stopTimer()
                 _uiState.update {
@@ -409,7 +639,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 if (uri != null) {
-                    onMediaCaptured(uri, isVideo = true)
+                    onMediaCaptured(uri, isVideo = true, applyWatermark = false)
                 } else if (error != null) {
                     showStatusMessage(error)
                 }
@@ -439,8 +669,23 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.stopVideoRecording()
     }
 
-    private fun onMediaCaptured(uri: Uri, isVideo: Boolean) {
+    @SuppressLint("MissingPermission")
+    private fun getLocationIfEnabled(): Location? {
+        if (!_uiState.value.gpsLocationTagEnabled) return null
+        return try {
+            val lm = getApplication<Application>().getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun onMediaCaptured(uri: Uri, isVideo: Boolean, applyWatermark: Boolean) {
         viewModelScope.launch {
+            if (applyWatermark && !isVideo && _uiState.value.watermarkSettings.enabled) {
+                mediaRepository.applyBottomLeftWatermark(uri, _uiState.value.watermarkSettings)
+            }
             val thumbnail = mediaRepository.loadThumbnail(uri)
             _uiState.update {
                 it.copy(
@@ -455,14 +700,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshLatestMedia() {
         viewModelScope.launch {
             val latest = mediaRepository.loadLatestMedia()
-            if (latest != null) {
-                _uiState.update {
-                    it.copy(
-                        lastCaptureUri = latest.uri,
-                        lastCaptureIsVideo = latest.isVideo,
-                        lastCaptureThumbnail = latest.thumbnail
-                    )
-                }
+            _uiState.update {
+                it.copy(
+                    lastCaptureUri = latest?.uri,
+                    lastCaptureIsVideo = latest?.isVideo ?: false,
+                    lastCaptureThumbnail = latest?.thumbnail
+                )
             }
         }
     }
@@ -496,6 +739,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         stopBurstShot()
+        stopTimeLapse()
         stopTimer()
         cameraController.release()
     }

@@ -6,17 +6,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
@@ -25,13 +20,7 @@ import androidx.compose.material.icons.rounded.Highlight
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -45,8 +34,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import `in`.satishyadav.chhayacam.camera.FlashSetting
-import `in`.satishyadav.chhayacam.camera.ProCapabilities
-import `in`.satishyadav.chhayacam.camera.SensorSize
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 
@@ -54,25 +41,13 @@ import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 fun TopCameraBar(
     themeMode: ThemeMode,
     flashSetting: FlashSetting,
+    hasFlashUnit: Boolean,
     filterActive: Boolean,
-    settingsExpanded: Boolean,
-    mirrorFrontCamera: Boolean,
-    shutterSoundEnabled: Boolean,
-    volumeKeyShutterEnabled: Boolean,
-    selectedPhotoResolution: SensorSize?,
-    selectedVideoResolution: SensorSize?,
-    rawToggleAvailable: Boolean,
-    capabilities: ProCapabilities,
     iconRotation: Float,
     onCycleTheme: () -> Unit,
     onCycleFlash: () -> Unit,
     onToggleFilters: () -> Unit,
-    onSettingsExpandedChange: (Boolean) -> Unit,
-    onToggleMirrorFront: () -> Unit,
-    onToggleShutterSound: () -> Unit,
-    onToggleVolumeKeyShutter: () -> Unit,
-    onSelectPhotoResolution: (SensorSize) -> Unit,
-    onSelectVideoResolution: (SensorSize) -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenAbout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -93,12 +68,12 @@ fun TopCameraBar(
             onClick = onCycleTheme
         )
 
-        // Right: Flash (when hardware present), Color Filters, Settings (⋮), and small circular "i"
+        // Right: Flash (when hardware present), Filters, Settings (⋮), and small circular "i"
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (capabilities.hasFlashUnit) {
+            if (hasFlashUnit) {
                 FlashToggleButton(
                     flashSetting = flashSetting,
                     iconRotation = iconRotation,
@@ -106,7 +81,6 @@ fun TopCameraBar(
                 )
             }
 
-            // Color Grading / Film Filters button
             Box(
                 modifier = Modifier
                     .size(38.dp)
@@ -129,132 +103,26 @@ fun TopCameraBar(
                 )
             }
 
-            // Three-dot Settings menu with full Photo & Video resolution pickers (smallest -> highest)
-            Box {
-                Box(
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(overlay.controlSurface)
+                    .border(1.dp, overlay.controlBorder, CircleShape)
+                    .clickable(role = Role.Button, onClick = onOpenSettings)
+                    .semantics { contentDescription = "Open settings" },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = null,
+                    tint = overlay.onSurface,
                     modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(overlay.controlSurface)
-                        .border(1.dp, overlay.controlBorder, CircleShape)
-                        .clickable(role = Role.Button) {
-                            onSettingsExpandedChange(!settingsExpanded)
-                        }
-                        .semantics { contentDescription = "Settings menu" },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = null,
-                        tint = overlay.onSurface,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .graphicsLayer { rotationZ = iconRotation }
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = settingsExpanded,
-                    onDismissRequest = { onSettingsExpandedChange(false) },
-                    containerColor = overlay.sheetSurface,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.heightIn(max = 420.dp)
-                ) {
-                    SettingsSwitchRow(
-                        label = "Volume key shutter",
-                        checked = volumeKeyShutterEnabled,
-                        onClick = onToggleVolumeKeyShutter
-                    )
-                    SettingsSwitchRow(
-                        label = "Mirror front photo",
-                        checked = mirrorFrontCamera,
-                        onClick = onToggleMirrorFront
-                    )
-                    SettingsSwitchRow(
-                        label = "Shutter sound",
-                        checked = shutterSoundEnabled,
-                        onClick = onToggleShutterSound
-                    )
-
-                    if (capabilities.availablePhotoResolutions.isNotEmpty()) {
-                        HorizontalDivider(color = overlay.controlBorder)
-                        SettingsHeaderRow("Photo resolution (smallest → highest)")
-                        capabilities.availablePhotoResolutions.forEach { size ->
-                            val isSelected = size == selectedPhotoResolution
-                            val isMax = size == capabilities.maxJpegResolution
-                            SettingsChoiceRow(
-                                label = buildString {
-                                    append(size.megaPixelsLabel())
-                                    append(" · ${size.formatLabel()}")
-                                    if (isMax) append(" (Max)")
-                                },
-                                selected = isSelected,
-                                onClick = {
-                                    onSelectPhotoResolution(size)
-                                    onSettingsExpandedChange(false)
-                                }
-                            )
-                        }
-                    }
-
-                    if (capabilities.availableVideoProfiles.isNotEmpty()) {
-                        HorizontalDivider(color = overlay.controlBorder)
-                        SettingsHeaderRow("Video resolution (smallest → highest)")
-                        capabilities.availableVideoProfiles.forEach { profile ->
-                            val isSelected = profile.size == selectedVideoResolution
-                            val fpsLabel = buildString {
-                                if (profile.supports30Fps) append("30")
-                                if (profile.supports30Fps && profile.supports60Fps) append("/")
-                                if (profile.supports60Fps) append("60")
-                                if (isNotEmpty()) append("fps")
-                            }
-                            SettingsChoiceRow(
-                                label = buildString {
-                                    append(profile.size.videoShortLabel())
-                                    append(" · ${profile.size.formatLabel()}")
-                                    if (fpsLabel.isNotEmpty()) append(" ($fpsLabel)")
-                                },
-                                selected = isSelected,
-                                onClick = {
-                                    onSelectVideoResolution(profile.size)
-                                    onSettingsExpandedChange(false)
-                                }
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = overlay.controlBorder)
-                    DropdownMenuItem(
-                        text = {
-                            val rawSummary = if (rawToggleAvailable) {
-                                "RAW ready"
-                            } else if (capabilities.hasRawCapability) {
-                                "RAW needs max >720p"
-                            } else {
-                                "No RAW on lens"
-                            }
-                            Text(
-                                text = "Sensor: ${capabilities.hardwareLevelLabel} · $rawSummary",
-                                color = overlay.onSurfaceMuted,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        },
-                        onClick = { onSettingsExpandedChange(false) }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "Saved locally in DCIM/ChhayaCam",
-                                color = overlay.onSurfaceMuted,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        },
-                        onClick = { onSettingsExpandedChange(false) }
-                    )
-                }
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = iconRotation }
+                )
             }
 
-            // Small semi-transparent circular "i" (About) icon in the top-right corner
             Box(
                 modifier = Modifier
                     .size(30.dp)
@@ -276,91 +144,6 @@ fun TopCameraBar(
             }
         }
     }
-}
-
-@Composable
-private fun SettingsHeaderRow(title: String) {
-    val overlay = ChhayaTheme.overlay
-    DropdownMenuItem(
-        text = {
-            Text(
-                text = title,
-                color = overlay.onSurfaceMuted,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-        },
-        onClick = {},
-        enabled = false
-    )
-}
-
-@Composable
-private fun SettingsChoiceRow(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val overlay = ChhayaTheme.overlay
-    DropdownMenuItem(
-        text = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = label,
-                    color = overlay.onSurface,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                if (selected) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        tint = overlay.onSurface,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        },
-        onClick = onClick
-    )
-}
-
-@Composable
-private fun SettingsSwitchRow(
-    label: String,
-    checked: Boolean,
-    onClick: () -> Unit
-) {
-    val overlay = ChhayaTheme.overlay
-    DropdownMenuItem(
-        text = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = label,
-                    color = overlay.onSurface,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Switch(
-                    checked = checked,
-                    onCheckedChange = null,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = overlay.surface,
-                        checkedTrackColor = overlay.onSurface
-                    )
-                )
-            }
-        },
-        onClick = onClick
-    )
 }
 
 @Composable

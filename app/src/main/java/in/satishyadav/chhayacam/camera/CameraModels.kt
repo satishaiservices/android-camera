@@ -17,6 +17,51 @@ enum class CameraMode(val label: String) {
     NIGHT("Night")
 }
 
+enum class ExtraMode(val label: String, val subtitle: String) {
+    QR_SCANNER("QR Scanner", "Offline barcode & QR reader"),
+    DOCUMENT_SCANNER("Document Scanner", "High-contrast page capture"),
+    PANORAMA("Panorama", "Guided multi-frame horizontal stitch"),
+    TIME_LAPSE("Time-Lapse", "Interval capture sequence"),
+    SLOW_MOTION("Slow Motion", "High-speed 120fps+ capture")
+}
+
+data class WatermarkSettings(
+    val enabled: Boolean = false,
+    val customText: String = "ChhayaCam",
+    val includeDateTime: Boolean = true,
+    val includeDeviceName: Boolean = false
+) {
+    fun buildStampLine(dateTimeText: String, deviceName: String): String {
+        val parts = buildList {
+            val trimmed = customText.trim()
+            if (trimmed.isNotEmpty()) add(trimmed)
+            if (includeDeviceName && deviceName.isNotBlank()) add(deviceName.trim())
+            if (includeDateTime && dateTimeText.isNotBlank()) add(dateTimeText.trim())
+        }
+        return parts.joinToString(" · ")
+    }
+}
+
+data class MediaItem(
+    val uri: Uri,
+    val isVideo: Boolean,
+    val displayName: String,
+    val dateAddedSec: Long,
+    val sizeBytes: Long
+)
+
+data class MediaExifMetadata(
+    val fileName: String,
+    val resolution: String,
+    val fileSizeLabel: String,
+    val iso: String,
+    val shutterSpeed: String,
+    val aperture: String,
+    val lens: String,
+    val dateTime: String,
+    val location: String?
+)
+
 enum class CaptureFormat(val label: String) {
     JPEG("JPEG"),
     RAW("RAW"),
@@ -318,6 +363,13 @@ data class ProCapabilities(
     val availablePhotoResolutions: List<SensorSize> = emptyList(),
     // Sorted SMALLEST -> HIGHEST
     val availableVideoProfiles: List<VideoProfileOption> = emptyList(),
+    val availableExtraModes: Set<ExtraMode> = setOf(
+        ExtraMode.QR_SCANNER,
+        ExtraMode.DOCUMENT_SCANNER,
+        ExtraMode.PANORAMA,
+        ExtraMode.TIME_LAPSE
+    ),
+    val slowMotionFpsLabel: String? = null,
     val isoMin: Int = 100,
     val isoMax: Int = 1600,
     val exposureTimeMinNs: Long = 1_000_000L,
@@ -508,6 +560,18 @@ data class CameraUiState(
     val mirrorFrontCamera: Boolean = true,
     val shutterSoundEnabled: Boolean = true,
     val volumeKeyShutterEnabled: Boolean = true,
+    val gridRuleOfThirdsEnabled: Boolean = false,
+    val gridGoldenRatioEnabled: Boolean = false,
+    val horizonLevelerEnabled: Boolean = false,
+    val horizonTiltDegrees: Float = 0f,
+    val gpsLocationTagEnabled: Boolean = false,
+    val watermarkSettings: WatermarkSettings = WatermarkSettings(),
+    val activeExtraMode: ExtraMode? = null,
+    val timeLapseIntervalSec: Int = 2,
+    val isTimeLapseRunning: Boolean = false,
+    val timeLapseFrameCount: Int = 0,
+    val panoramaFrameCount: Int = 0,
+    val qrScanResult: String? = null,
     val extensionActiveLabel: String? = null,
     val extensionFallbackMessage: String? = null,
     val activeProTab: ProControlTab = ProControlTab.ISO,
@@ -515,9 +579,11 @@ data class CameraUiState(
     val histogramEnabled: Boolean = false,
     val proCapabilities: ProCapabilities = ProCapabilities(),
     val proSettings: ProSettings = ProSettings(),
+    val recentMedia: List<MediaItem> = emptyList(),
     val showFilterTray: Boolean = false,
-    val showSettingsMenu: Boolean = false,
-    val showAboutDialog: Boolean = false,
+    val showSettingsScreen: Boolean = false,
+    val showAboutScreen: Boolean = false,
+    val showMediaViewer: Boolean = false,
     val statusMessage: String? = null,
     val cameraError: String? = null
 ) {

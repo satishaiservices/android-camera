@@ -84,6 +84,8 @@ dependencies {
     implementation(libs.androidx.camera.compose)
 
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.exifinterface)
+    implementation(libs.zxing.core)
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)

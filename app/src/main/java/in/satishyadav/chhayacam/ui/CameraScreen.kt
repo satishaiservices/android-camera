@@ -1,12 +1,19 @@
 package `in`.satishyadav.chhayacam.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.OrientationEventListener
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.compose.CameraXViewfinder
@@ -24,11 +31,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,6 +48,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -68,6 +78,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -79,18 +90,21 @@ import `in`.satishyadav.chhayacam.R
 import `in`.satishyadav.chhayacam.camera.CameraMode
 import `in`.satishyadav.chhayacam.camera.CameraUiState
 import `in`.satishyadav.chhayacam.camera.CameraViewModel
+import `in`.satishyadav.chhayacam.camera.CaptureFormat
+import `in`.satishyadav.chhayacam.camera.ExtraMode
 import `in`.satishyadav.chhayacam.camera.FilmFilter
 import `in`.satishyadav.chhayacam.camera.OrientationHelper
-import `in`.satishyadav.chhayacam.ui.components.AboutDialog
 import `in`.satishyadav.chhayacam.ui.components.BottomCameraBar
 import `in`.satishyadav.chhayacam.ui.components.BurstCounterBadge
 import `in`.satishyadav.chhayacam.ui.components.FilterTray
+import `in`.satishyadav.chhayacam.ui.components.FramingAidsOverlay
 import `in`.satishyadav.chhayacam.ui.components.HistogramOverlay
 import `in`.satishyadav.chhayacam.ui.components.ProControlPanel
 import `in`.satishyadav.chhayacam.ui.components.RecordingTimerBadge
 import `in`.satishyadav.chhayacam.ui.components.TopCameraBar
 import `in`.satishyadav.chhayacam.ui.components.VideoControlBar
 import `in`.satishyadav.chhayacam.ui.theme.ChhayaTheme
+import kotlin.math.atan2
 
 @Composable
 fun CameraScreen(
@@ -122,6 +136,37 @@ fun CameraScreen(
     ) { granted ->
         hasAudioPermission = granted
         viewModel.startRecording(withAudio = granted)
+    }
+
+    // Location permission requested ONLY when user toggles GPS Location Tag ON in Settings.
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        viewModel.setGpsLocationTagEnabled(granted)
+    }
+
+    // Horizon Leveler accelerometer sensor (active ONLY when toggle is ON)
+    DisposableEffect(context, uiState.horizonLevelerEnabled) {
+        if (!uiState.horizonLevelerEnabled) return@DisposableEffect onDispose {}
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val sensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val x = event.values[0]
+                val y = event.values[1]
+                val tiltDeg = Math.toDegrees(atan2(x.toDouble(), y.toDouble())).toFloat()
+                viewModel.updateHorizonTilt(tiltDeg)
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        if (sensor != null) {
+            sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+        }
+        onDispose { sensorManager?.unregisterListener(listener) }
     }
 
     val orientationListener = remember(context) {
@@ -184,9 +229,21 @@ fun CameraScreen(
         }
     }
 
+    val anyOverlayOpen = uiState.showSettingsScreen || uiState.showAboutScreen || uiState.showMediaViewer
+
     LaunchedEffect(volumeShutterTrigger) {
-        if (volumeShutterTrigger > 0 && hasCameraPermission && !uiState.showAboutDialog) {
+        if (volumeShutterTrigger > 0 && hasCameraPermission && !anyOverlayOpen) {
             handleShutterAction()
+        }
+    }
+
+    // System back closes open screens gracefully
+    BackHandler(enabled = anyOverlayOpen || uiState.activeExtraMode != null) {
+        when {
+            uiState.showMediaViewer -> viewModel.closeMediaViewer()
+            uiState.showAboutScreen -> viewModel.setAboutScreenVisible(false)
+            uiState.showSettingsScreen -> viewModel.setSettingsScreenVisible(false)
+            uiState.activeExtraMode != null -> viewModel.exitExtraMode()
         }
     }
 
@@ -201,12 +258,11 @@ fun CameraScreen(
 
     val analysisActive = uiState.activeMode == CameraMode.PRO &&
         (uiState.histogramEnabled || uiState.focusPeakingEnabled)
-    // Rebind only when transitioning between Original (no GPU effect) and any graded film filter;
-    // switching among the 14 graded filters updates the live GLSL uniform instantly with zero rebind.
     val gpuEffectActive = uiState.activeFilter != FilmFilter.ORIGINAL
 
     LaunchedEffect(
         uiState.activeMode,
+        uiState.activeExtraMode,
         uiState.lensFacing,
         uiState.captureFormat,
         uiState.selectedPhotoResolution,
@@ -222,6 +278,7 @@ fun CameraScreen(
     val surfaceRequest by viewModel.surfaceRequest.collectAsStateWithLifecycle()
     val histogramData by viewModel.histogramData.collectAsStateWithLifecycle()
     val focusPeakingBitmap by viewModel.focusPeakingBitmap.collectAsStateWithLifecycle()
+    val qrResult by viewModel.qrCodeResult.collectAsStateWithLifecycle()
     val coordinateTransformer = remember { MutableCoordinateTransformer() }
 
     var targetIconRotation by remember { mutableFloatStateOf(0f) }
@@ -250,7 +307,7 @@ fun CameraScreen(
             .fillMaxSize()
             .background(overlay.surface)
     ) {
-        // Full-bleed distraction-free camera viewfinder (filters rendered via GPU CameraEffect)
+        // Full-bleed distraction-free camera viewfinder
         surfaceRequest?.let { request ->
             CameraXViewfinder(
                 surfaceRequest = request,
@@ -280,7 +337,7 @@ fun CameraScreen(
             )
         }
 
-        // Optional real-time Focus Peaking overlay (Pro mode only)
+        // Optional Focus Peaking overlay (Pro mode only)
         if (uiState.activeMode == CameraMode.PRO && uiState.focusPeakingEnabled) {
             focusPeakingBitmap?.let { bmp ->
                 val peakingImage = remember(bmp) { bmp.asImageBitmap() }
@@ -293,7 +350,16 @@ fun CameraScreen(
             }
         }
 
-        // Subtle Coffee transition fade during lens switch
+        // Optional Framing Aids (Rule of Thirds, Golden Ratio, Horizon Leveler — ALL OFF by default)
+        FramingAidsOverlay(
+            showRuleOfThirds = uiState.gridRuleOfThirdsEnabled,
+            showGoldenRatio = uiState.gridGoldenRatioEnabled,
+            showHorizonLeveler = uiState.horizonLevelerEnabled,
+            horizonTiltDegrees = uiState.horizonTiltDegrees,
+            lineColor = overlay.focusReticle,
+            levelColor = Color(0xFFD8B894)
+        )
+
         if (flipFade.value > 0f) {
             Box(
                 modifier = Modifier
@@ -302,30 +368,20 @@ fun CameraScreen(
             )
         }
 
-        // Softly translucent top gradient scrim
+        // Softly translucent gradient scrims
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(128.dp)
                 .align(Alignment.TopCenter)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(overlay.topBarScrim, Color.Transparent)
-                    )
-                )
+                .background(Brush.verticalGradient(listOf(overlay.topBarScrim, Color.Transparent)))
         )
-
-        // Softly translucent bottom gradient scrim
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(240.dp)
                 .align(Alignment.BottomCenter)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, overlay.bottomBarScrim)
-                    )
-                )
+                .background(Brush.verticalGradient(listOf(Color.Transparent, overlay.bottomBarScrim)))
         )
 
         uiState.focusPoint?.let { pt ->
@@ -335,30 +391,123 @@ fun CameraScreen(
         TopCameraBar(
             themeMode = uiState.themeMode,
             flashSetting = uiState.flashSetting,
+            hasFlashUnit = uiState.proCapabilities.hasFlashUnit,
             filterActive = uiState.showFilterTray || gpuEffectActive,
-            settingsExpanded = uiState.showSettingsMenu,
-            mirrorFrontCamera = uiState.mirrorFrontCamera,
-            shutterSoundEnabled = uiState.shutterSoundEnabled,
-            volumeKeyShutterEnabled = uiState.volumeKeyShutterEnabled,
-            selectedPhotoResolution = uiState.selectedPhotoResolution,
-            selectedVideoResolution = uiState.selectedVideoResolution,
-            rawToggleAvailable = uiState.isRawToggleAvailable,
-            capabilities = uiState.proCapabilities,
             iconRotation = iconRotation,
             onCycleTheme = viewModel::cycleThemeMode,
             onCycleFlash = viewModel::cycleFlashSetting,
             onToggleFilters = viewModel::toggleFilterTray,
-            onSettingsExpandedChange = viewModel::setSettingsMenuExpanded,
-            onToggleMirrorFront = viewModel::toggleMirrorFrontCamera,
-            onToggleShutterSound = viewModel::toggleShutterSound,
-            onToggleVolumeKeyShutter = viewModel::toggleVolumeKeyShutter,
-            onSelectPhotoResolution = viewModel::selectPhotoResolution,
-            onSelectVideoResolution = viewModel::selectVideoResolution,
-            onOpenAbout = { viewModel.setAboutDialogVisible(true) },
+            onOpenSettings = { viewModel.setSettingsScreenVisible(true) },
+            onOpenAbout = { viewModel.setAboutScreenVisible(true) },
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
-        // Live RGB / Luminance Histogram overlay in top-left below bar (Pro mode only)
+        // Active Extra Mode pill (only when user picked one from Settings -> Extra Modes)
+        AnimatedVisibility(
+            visible = uiState.activeExtraMode != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 74.dp)
+        ) {
+            uiState.activeExtraMode?.let { extra ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = overlay.sheetSurface,
+                    modifier = Modifier.border(1.dp, overlay.controlBorder, RoundedCornerShape(16.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = when (extra) {
+                                ExtraMode.TIME_LAPSE -> if (uiState.isTimeLapseRunning) {
+                                    "Time-Lapse · ${uiState.timeLapseFrameCount} frames"
+                                } else {
+                                    "Time-Lapse · ${uiState.timeLapseIntervalSec}s"
+                                }
+
+                                ExtraMode.PANORAMA -> "Panorama · ${uiState.panoramaFrameCount} frames"
+                                else -> extra.label
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = overlay.onSurface
+                        )
+                        if (extra == ExtraMode.PANORAMA && uiState.panoramaFrameCount >= 2) {
+                            Text(
+                                text = "Stitch",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = overlay.surface,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(overlay.onSurface)
+                                    .clickable { viewModel.finishPanoramaStitch() }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Exit ${extra.label}",
+                            tint = overlay.onSurfaceMuted,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { viewModel.exitExtraMode() }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Offline QR Scanner decoded result card
+        AnimatedVisibility(
+            visible = uiState.activeExtraMode == ExtraMode.QR_SCANNER && !qrResult.isNullOrBlank(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 24.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = overlay.sheetSurface,
+                modifier = Modifier.border(1.dp, overlay.controlBorder, RoundedCornerShape(20.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "QR Detected",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = overlay.onSurface
+                    )
+                    Text(
+                        text = qrResult.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = overlay.onSurfaceMuted
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("QR", qrResult.orEmpty()))
+                            viewModel.clearQrScanResult()
+                        }) {
+                            Text("Copy", color = overlay.onSurface)
+                        }
+                        TextButton(onClick = { viewModel.clearQrScanResult() }) {
+                            Text("Dismiss", color = overlay.onSurfaceMuted)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live RGB / Luminance Histogram overlay (Pro mode only)
         AnimatedVisibility(
             visible = uiState.activeMode == CameraMode.PRO &&
                 uiState.histogramEnabled &&
@@ -404,16 +553,12 @@ fun CameraScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 96.dp, start = 24.dp, end = 24.dp)
+                .padding(top = 112.dp, start = 24.dp, end = 24.dp)
         ) {
             Surface(
                 color = overlay.sheetSurface,
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.border(
-                    width = 1.dp,
-                    color = overlay.controlBorder,
-                    shape = RoundedCornerShape(16.dp)
-                )
+                modifier = Modifier.border(1.dp, overlay.controlBorder, RoundedCornerShape(16.dp))
             ) {
                 Text(
                     text = bannerMessage.orEmpty(),
@@ -441,6 +586,39 @@ fun CameraScreen(
                     onSelectFilter = viewModel::selectFilter,
                     modifier = Modifier.padding(bottom = 12.dp)
                 )
+            }
+
+            AnimatedVisibility(
+                visible = uiState.activeExtraMode == ExtraMode.TIME_LAPSE && !uiState.showFilterTray,
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = overlay.sheetSurface,
+                    modifier = Modifier
+                        .padding(bottom = 10.dp)
+                        .border(1.dp, overlay.controlBorder, RoundedCornerShape(18.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(1, 2, 5, 10).forEach { sec ->
+                            val selected = uiState.timeLapseIntervalSec == sec
+                            Text(
+                                text = "${sec}s",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) overlay.surface else overlay.onSurface,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) overlay.onSurface else Color.Transparent)
+                                    .clickable { viewModel.setTimeLapseInterval(sec) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             AnimatedVisibility(
@@ -502,17 +680,77 @@ fun CameraScreen(
                 onBurstStop = viewModel::stopBurstShot,
                 onPauseResumeClick = viewModel::togglePauseResumeRecording,
                 onToggleMicMute = viewModel::toggleMicMute,
-                onThumbnailClick = {
-                    uiState.lastCaptureUri?.let { uri ->
-                        openMediaInGallery(context, uri, uiState.lastCaptureIsVideo)
-                    }
-                },
+                onThumbnailClick = { viewModel.openMediaViewer() },
                 onFlipCamera = viewModel::toggleLensFacing
             )
         }
 
-        if (uiState.showAboutDialog) {
-            AboutDialog(onDismiss = { viewModel.setAboutDialogVisible(false) })
+        // Full-screen Coffee Material 3 Settings Screen
+        AnimatedVisibility(
+            visible = uiState.showSettingsScreen,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            SettingsScreen(
+                uiState = uiState,
+                onClose = { viewModel.setSettingsScreenVisible(false) },
+                onSelectExtraMode = viewModel::selectExtraMode,
+                onSelectPhotoResolution = viewModel::selectPhotoResolution,
+                onSelectVideoResolution = viewModel::selectVideoResolution,
+                onToggleRaw = { enabled ->
+                    viewModel.selectCaptureFormat(
+                        if (enabled) CaptureFormat.RAW_JPEG else CaptureFormat.JPEG
+                    )
+                },
+                onToggleRuleOfThirds = viewModel::toggleGridRuleOfThirds,
+                onToggleGoldenRatio = viewModel::toggleGridGoldenRatio,
+                onToggleHorizonLeveler = viewModel::toggleHorizonLeveler,
+                onToggleVolumeShutter = viewModel::toggleVolumeKeyShutter,
+                onToggleMirrorFront = viewModel::toggleMirrorFrontCamera,
+                onToggleShutterSound = viewModel::toggleShutterSound,
+                onRequestGpsToggle = { enable ->
+                    if (!enable) {
+                        viewModel.setGpsLocationTagEnabled(false)
+                    } else {
+                        val fine = hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
+                        val coarse = hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        if (fine || coarse) {
+                            viewModel.setGpsLocationTagEnabled(true)
+                        } else {
+                            locationPermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    }
+                },
+                onUpdateWatermark = viewModel::updateWatermarkSettings
+            )
+        }
+
+        // Full-screen In-App Photo Preview Viewer with swipe, zoom, EXIF, share, delete
+        AnimatedVisibility(
+            visible = uiState.showMediaViewer,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            MediaViewerScreen(
+                items = uiState.recentMedia,
+                mediaRepository = viewModel.mediaRepository,
+                onClose = viewModel::closeMediaViewer,
+                onDelete = viewModel::deleteMediaItem
+            )
+        }
+
+        // Full-screen About ("i") Screen with Satish Yadav developer info & clickable contacts
+        AnimatedVisibility(
+            visible = uiState.showAboutScreen,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            AboutScreen(onClose = { viewModel.setAboutScreenVisible(false) })
         }
     }
 }
@@ -615,17 +853,6 @@ private fun openAppSettings(context: Context) {
     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
         data = Uri.fromParts("package", context.packageName, null)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    try {
-        context.startActivity(intent)
-    } catch (_: Exception) {
-    }
-}
-
-private fun openMediaInGallery(context: Context, uri: Uri, isVideo: Boolean) {
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, if (isVideo) "video/*" else "image/*")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     try {
         context.startActivity(intent)

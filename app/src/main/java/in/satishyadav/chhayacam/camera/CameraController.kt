@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.RggbChannelVector
+import android.location.Location
 import android.media.MediaActionSound
 import android.media.MediaRecorder
 import android.net.Uri
@@ -88,11 +89,17 @@ class CameraController(
     private val _focusPeakingBitmap = MutableStateFlow<Bitmap?>(null)
     val focusPeakingBitmap: StateFlow<Bitmap?> = _focusPeakingBitmap.asStateFlow()
 
+    private val _qrCodeResult = MutableStateFlow<String?>(null)
+    val qrCodeResult: StateFlow<String?> = _qrCodeResult.asStateFlow()
+
     @Volatile
     private var histogramEnabledFlag = false
 
     @Volatile
     private var focusPeakingEnabledFlag = false
+
+    @Volatile
+    private var qrScanEnabledFlag = false
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
@@ -123,6 +130,15 @@ class CameraController(
         if (!focusPeakingEnabled) _focusPeakingBitmap.value = null
     }
 
+    fun setQrScanEnabled(enabled: Boolean) {
+        qrScanEnabledFlag = enabled
+        if (!enabled) _qrCodeResult.value = null
+    }
+
+    fun clearQrCodeResult() {
+        _qrCodeResult.value = null
+    }
+
     fun updateDeviceOrientation(snappedDegrees: Int) {
         val rotation = when (((snappedDegrees % 360) + 360) % 360) {
             90 -> Surface.ROTATION_270
@@ -147,9 +163,11 @@ class CameraController(
         flashSetting: FlashSetting,
         videoTorchEnabled: Boolean,
         activeFilter: FilmFilter,
+        activeExtraMode: ExtraMode? = null,
         enableAnalysis: Boolean
     ): BoundCameraInfo {
         colorProcessor.activeFilterIndex = activeFilter.shaderIndex
+        qrScanEnabledFlag = activeExtraMode == ExtraMode.QR_SCANNER
 
         val provider = cameraProvider ?: ProcessCameraProvider.getInstance(context)
             .await(mainExecutor)
@@ -311,8 +329,13 @@ class CameraController(
                 else -> CameraEffect.PREVIEW or CameraEffect.IMAGE_CAPTURE
             }
 
-            val shouldBindAnalysis = enableAnalysis && mode == CameraMode.PRO
-            val analysis = if (shouldBindAnalysis) buildImageAnalysis() else null
+            val shouldBindAnalysis = (enableAnalysis && mode == CameraMode.PRO) ||
+                activeExtraMode == ExtraMode.QR_SCANNER
+            val analysis = when {
+                activeExtraMode == ExtraMode.QR_SCANNER -> buildQrAnalysis()
+                shouldBindAnalysis -> buildImageAnalysis()
+                else -> null
+            }
             imageAnalysis = analysis
 
             val group = UseCaseGroup.Builder()
@@ -461,6 +484,31 @@ class CameraController(
                         isFocusPeakingEnabled = { focusPeakingEnabledFlag },
                         onHistogram = { data -> _histogramData.value = data },
                         onFocusPeaking = { bmp -> _focusPeakingBitmap.value = bmp }
+                    )
+                )
+            }
+    }
+
+    private fun buildQrAnalysis(): ImageAnalysis {
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(1280, 720),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                )
+            )
+            .build()
+
+        return ImageAnalysis.Builder()
+            .setResolutionSelector(resolutionSelector)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+            .apply {
+                setAnalyzer(
+                    analysisExecutor,
+                    QrCodeAnalyzer(
+                        isEnabled = { qrScanEnabledFlag },
+                        onDecoded = { text -> _qrCodeResult.value = text }
                     )
                 )
             }
@@ -630,6 +678,25 @@ class CameraController(
         val expRange = info2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val minFocusDist = info2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
 
+        // Probe high-speed video support for Slow Motion mode (>= 120fps)
+        val highSpeedMaxFps = try {
+            streamMap?.highSpeedVideoFpsRanges
+                ?.maxOfOrNull { it.upper }
+                ?: 0
+        } catch (_: Exception) {
+            0
+        }
+        val extraModes = buildSet {
+            add(ExtraMode.QR_SCANNER)
+            add(ExtraMode.DOCUMENT_SCANNER)
+            add(ExtraMode.PANORAMA)
+            add(ExtraMode.TIME_LAPSE)
+            if (highSpeedMaxFps >= 120) {
+                add(ExtraMode.SLOW_MOTION)
+            }
+        }
+        val slowMoLabel = if (highSpeedMaxFps >= 120) "${highSpeedMaxFps}fps" else null
+
         val exposureState = camera.cameraInfo.exposureState
         val evRange = exposureState.exposureCompensationRange
         val evStep = exposureState.exposureCompensationStep.toFloat().let { if (it > 0f) it else 0.5f }
@@ -652,6 +719,8 @@ class CameraController(
             maxJpegResolution = maxJpeg,
             availablePhotoResolutions = jpegSizes,
             availableVideoProfiles = videoProfiles,
+            availableExtraModes = extraModes,
+            slowMotionFpsLabel = slowMoLabel,
             isoMin = isoRange?.lower ?: 100,
             isoMax = isoRange?.upper ?: 1600,
             exposureTimeMinNs = expRange?.lower ?: 1_000_000L,
@@ -802,6 +871,7 @@ class CameraController(
         lensFacing: Int,
         mirrorFrontCamera: Boolean,
         playSound: Boolean,
+        location: Location? = null,
         burstSuffix: String = "",
         onSaved: (Uri) -> Unit,
         onError: (String) -> Unit
@@ -814,6 +884,9 @@ class CameraController(
         val metadata = ImageCapture.Metadata().apply {
             if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
                 isReversedHorizontal = mirrorFrontCamera
+            }
+            if (location != null) {
+                this.location = location
             }
         }
 

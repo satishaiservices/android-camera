@@ -16,6 +16,7 @@ import `in`.satishyadav.chhayacam.camera.RawCapabilityGate
 import `in`.satishyadav.chhayacam.camera.SensorSize
 import `in`.satishyadav.chhayacam.camera.VideoProfileHelper
 import `in`.satishyadav.chhayacam.camera.VideoProfileOption
+import `in`.satishyadav.chhayacam.camera.WatermarkSettings
 import `in`.satishyadav.chhayacam.ui.theme.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -199,6 +200,38 @@ class ChhayaCamDefaultsTest {
         val shade = KelvinToRggb.calculate(7500)
         assertTrue(tungsten.blue > tungsten.red)
         assertTrue(shade.red > shade.blue)
+    }
+
+    @Test
+    fun framingAidsGpsAndWatermarkDefaultOff() {
+        val state = CameraUiState()
+        assertFalse(state.gridRuleOfThirdsEnabled)
+        assertFalse(state.gridGoldenRatioEnabled)
+        assertFalse(state.horizonLevelerEnabled)
+        assertFalse(state.gpsLocationTagEnabled)
+        assertFalse(state.watermarkSettings.enabled)
+        assertTrue(state.volumeKeyShutterEnabled)
+    }
+
+    @Test
+    fun watermarkBuildsCleanBottomLeftStampText() {
+        val wm = WatermarkSettings(
+            enabled = true,
+            customText = "Satish Yadav",
+            includeDateTime = true,
+            includeDeviceName = true
+        )
+        assertEquals(
+            "Satish Yadav · Nokia 8.1 · 29 Dec 2026",
+            wm.buildStampLine("29 Dec 2026", "Nokia 8.1")
+        )
+        val textOnly = WatermarkSettings(
+            enabled = true,
+            customText = "ChhayaCam",
+            includeDateTime = false,
+            includeDeviceName = false
+        )
+        assertEquals("ChhayaCam", textOnly.buildStampLine("29 Dec 2026", "Nokia 8.1"))
     }
 
     @Test
